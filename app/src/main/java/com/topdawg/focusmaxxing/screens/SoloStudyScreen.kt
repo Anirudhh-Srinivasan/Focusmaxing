@@ -6,10 +6,14 @@ import android.os.ParcelFileDescriptor
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -23,6 +27,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
@@ -45,6 +50,9 @@ import kotlin.math.roundToInt
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
 
 @Composable
 fun SoloStudyScreen(viewModel: SoloViewModel, onBack: () -> Unit) {
@@ -168,7 +176,7 @@ fun SoloStudyScreen(viewModel: SoloViewModel, onBack: () -> Unit) {
             TextButton(onClick = onLeaveRequested, enabled = !leaving) { Text(if (leaving) "Saving…" else "Leave", color = ArcadeColors.TextMuted) }
         }
         error?.takeIf(String::isNotBlank)?.let { Text(it, color = ArcadeColors.Danger, modifier = Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall) }
-        if (material.isPdf) {
+    if (material.isPdf) {
             LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) { items(material.pageCount) { index -> PdfPage(material.localPath, index, Modifier.fillMaxWidth()) } }
         } else if (textResult.isFailure) {
             Column(Modifier.padding(20.dp)) { Text("Could not read this text material from private storage.", color = ArcadeColors.Danger); TextButton(onClick = onLeaveRequested) { Text("Leave session") } }
@@ -184,23 +192,98 @@ fun SoloStudyScreen(viewModel: SoloViewModel, onBack: () -> Unit) {
 
 @Composable private fun PdfPage(path: String, pageIndex: Int, modifier: Modifier = Modifier) {
     var retry by remember { mutableIntStateOf(0) }
-    val result by produceState<Result<Bitmap?>?>(null, path, pageIndex, retry) { value = runCatching { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { PdfBitmapCache.render(path, pageIndex) } } }
+    val context = LocalContext.current
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val screenWidthPx = remember(context, density) { (context.resources.displayMetrics.widthPixels * 2).coerceAtLeast(1200) }
+    val result by produceState<Result<Bitmap?>?>(null, path, pageIndex, retry, screenWidthPx) { value = runCatching { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { PdfBitmapCache.render(path, pageIndex, screenWidthPx) } } }
     val bitmap = result?.getOrNull()
-    if (bitmap != null) Image(bitmap.asImageBitmap(), "PDF page ${pageIndex + 1}", modifier = modifier.heightIn(min = 400.dp))
-    else if (result?.isFailure == true) Column(modifier.padding(16.dp)) { Text("Could not render page ${pageIndex + 1}.", color = ArcadeColors.Danger); TextButton(onClick = { retry++ }) { Text("Retry") } }
-    else Box(modifier.height(480.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = ArcadeColors.TextMuted) }
+    var zoom by remember(path, pageIndex) { mutableFloatStateOf(1f) }
+    var panX by remember(path, pageIndex) { mutableFloatStateOf(0f) }
+    var panY by remember(path, pageIndex) { mutableFloatStateOf(0f) }
+    BoxWithConstraints(modifier) {
+        val widthPx = with(density) { maxWidth.toPx() }
+        val pageRatio = bitmap?.let { it.height.toFloat() / it.width } ?: 1.414f
+        val pageHeight = with(density) { (widthPx * pageRatio).toDp() }
+        val interaction = Modifier
+            .clipToBounds()
+            .pointerInput(path, pageIndex, widthPx, pageHeight) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var previousCentroid: Offset? = null
+                    var previousSpan = 0f
+                    do {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val pressed = event.changes.filter { it.pressed }
+                        if (pressed.isEmpty()) break
+                        if (pressed.size >= 2 || zoom > 1f) {
+                            val centroid = pressed.map { it.position }.reduce { a, b -> a + b } / pressed.size.toFloat()
+                            val span = pressed.map { (it.position - centroid).getDistance() }.average().toFloat() * 2f
+                            val oldCentroid = previousCentroid
+                            val nextZoom = if (pressed.size >= 2 && previousSpan > 0f && span > 0f) (zoom * span / previousSpan).coerceIn(1f, 4f) else zoom
+                            val maxX = widthPx * (nextZoom - 1f) / 2f
+                            val maxY = pageHeight.toPx() * (nextZoom - 1f) / 2f
+                            zoom = nextZoom
+                            if (oldCentroid != null) {
+                                panX = (panX + centroid.x - oldCentroid.x).coerceIn(-maxX, maxX)
+                                panY = (panY + centroid.y - oldCentroid.y).coerceIn(-maxY, maxY)
+                            }
+                            if (nextZoom == 1f) { panX = 0f; panY = 0f }
+                            pressed.forEach { it.consume() }
+                            previousCentroid = centroid
+                            previousSpan = span
+                        } else {
+                            previousCentroid = null
+                            previousSpan = 0f
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            }
+            .pointerInput(path, pageIndex) {
+                detectTapGestures(onDoubleTap = {
+                    val next = if (zoom < 1.5f) 2f else 1f
+                    zoom = next
+                    if (next == 1f) { panX = 0f; panY = 0f }
+                })
+            }
+        when {
+            bitmap != null && !bitmap.isRecycled -> Image(
+                bitmap.asImageBitmap(), "PDF page ${pageIndex + 1}",
+                modifier = interaction
+                    .fillMaxWidth()
+                    .height(pageHeight)
+                    .background(Color.White)
+                    .graphicsLayer { scaleX = zoom; scaleY = zoom; translationX = panX; translationY = panY }
+                    .border(1.dp, ArcadeColors.Border, PixelShape(steps = 1))
+            )
+            result?.isFailure == true -> PixelCard(Modifier.fillMaxWidth().heightIn(min = 240.dp), accent = ArcadeColors.Danger) {
+                Text("PAGE ${pageIndex + 1} COULDN'T LOAD", color = ArcadeColors.Danger, style = MaterialTheme.typography.labelLarge)
+                Text("This PDF page may be encrypted or damaged.", color = ArcadeColors.TextMuted, style = MaterialTheme.typography.bodySmall)
+                PixelButton("RETRY PAGE", { retry++ }, kind = PixelButtonKind.Secondary)
+            }
+            else -> PixelCard(Modifier.fillMaxWidth().height(420.dp), accent = ArcadeColors.Border, containerColor = Color.White) {
+                Box(Modifier.fillMaxSize().semantics { contentDescription = "Loading PDF page ${pageIndex + 1}" }, contentAlignment = Alignment.Center) {
+                    PixelLoadingIndicator(color = ArcadeColors.AccentDim, contentDescription = "Loading PDF page ${pageIndex + 1}")
+                }
+            }
+        }
+    }
 }
 
 private object PdfBitmapCache {
-    private val cache = object : LinkedHashMap<String, Bitmap>(16, .75f, true) {
-        private var bytes = 0
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean { if (bytes > SoloConstants.PDF_BITMAP_CACHE_BYTES) { eldest?.value?.let { bytes -= it.allocationByteCount; it.recycle() }; return true }; return false }
-        override fun put(key: String, value: Bitmap): Bitmap? { bytes += value.allocationByteCount; return super.put(key, value) }
+    private const val MAX_CACHED_PAGES = 4
+    private val cache = object : LinkedHashMap<String, Bitmap>(MAX_CACHED_PAGES + 1, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean {
+            if (size > MAX_CACHED_PAGES) {
+                eldest?.value?.let { if (!it.isRecycled) it.recycle() }
+                return true
+            }
+            return false
+        }
     }
-    @Synchronized fun render(path: String, page: Int): Bitmap? {
-        val key = "$path#$page"; cache[key]?.let { return it }
+    @Synchronized fun render(path: String, page: Int, targetWidth: Int): Bitmap? {
+        val key = "$path#$page@$targetWidth"; cache[key]?.takeUnless(Bitmap::isRecycled)?.let { return it }
         val descriptor = ParcelFileDescriptor.open(File(path), ParcelFileDescriptor.MODE_READ_ONLY)
-        val bitmap = descriptor.use { pfd -> PdfRenderer(pfd).use { renderer -> if (page !in 0 until renderer.pageCount) return null; renderer.openPage(page).use { pdfPage -> val width = 1400; val height = (width * pdfPage.height.toFloat() / pdfPage.width).roundToInt().coerceAtLeast(1); Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { pdfPage.render(it, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) } } } }
+        val bitmap = descriptor.use { pfd -> PdfRenderer(pfd).use { renderer -> if (page !in 0 until renderer.pageCount) return null; renderer.openPage(page).use { pdfPage -> val width = targetWidth.coerceAtLeast(1200); val height = (width * pdfPage.height.toFloat() / pdfPage.width).roundToInt().coerceAtLeast(1); Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { output -> output.eraseColor(android.graphics.Color.WHITE); pdfPage.render(output, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) } } } }
         cache[key] = bitmap; return bitmap
     }
 }
