@@ -21,6 +21,11 @@ app/google-services.json
 *.pem
 __pycache__/
 .pytest_cache/
+.ruff_cache/
+.kotlin/
+.freebuff/
+**/*-debug.log
+.firebaserc
 **/.venv/
 test-material.pdf
 test-material.txt
