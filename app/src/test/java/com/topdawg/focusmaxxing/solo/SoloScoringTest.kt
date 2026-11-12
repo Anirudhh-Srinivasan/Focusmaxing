@@ -37,7 +37,7 @@ class SoloScoringTest {
     }
 
     @Test fun debugFastModeIsAbsentFromReleaseConfiguration() {
-        if (com.topdawg.focusmaxxing.BuildConfig.DEBUG) {
+        if (SoloConstants.DEVELOPMENT_MODE) {
             assertEquals(true, 2 in SoloConstants.SESSION_LENGTHS_MINUTES)
             assertEquals(30, SoloConstants.CHECKPOINT_INTERVAL_MIN_SECONDS)
             assertEquals(45, SoloConstants.CHECKPOINT_INTERVAL_MAX_SECONDS)

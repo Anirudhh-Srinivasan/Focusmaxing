@@ -17,7 +17,7 @@ class SoloMaterialFiles(private val context: Context, private val store: SoloLoc
         val extension = displayName.substringAfterLast('.', "").lowercase()
         require(extension == "pdf" || extension == "txt") { "Choose a PDF or TXT file." }
         val mimeType = if (extension == "pdf") "application/pdf" else "text/plain"
-        val directory = File(context.filesDir, "solo/materials").apply { mkdirs() }
+        val directory = File(context.filesDir, "solo/${store.accountKey}/materials").apply { mkdirs() }
         val localId = UUID.randomUUID().toString()
         val destination = File(directory, "$localId.$extension")
         try {
@@ -60,6 +60,25 @@ class SoloMaterialFiles(private val context: Context, private val store: SoloLoc
     }
 
     fun readTxtPages(material: SoloMaterial): List<String> = splitTxtIntoPages(File(material.localPath).readText(Charsets.UTF_8))
+
+    fun importShared(shared: com.topdawg.focusmaxxing.data.SharedMaterial, backendId: String): SoloMaterial {
+        require(shared.bytes.size in 1..SoloConstants.MAX_UPLOAD_BYTES) { "Shared material is empty or exceeds 20 MB." }
+        val pdf = shared.mimeType.substringBefore(';') == "application/pdf"
+        require(pdf || shared.mimeType.substringBefore(';') == "text/plain") { "The room material must be PDF or TXT." }
+        val directory = File(context.filesDir, "solo/${store.accountKey}/materials").apply { mkdirs() }
+        val id = UUID.randomUUID().toString()
+        val file = File(directory, "$id.${if (pdf) "pdf" else "txt"}")
+        try {
+            file.writeBytes(shared.bytes)
+            val counts = if (pdf) ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    require(renderer.pageCount in 1..SoloConstants.MAX_PDF_PAGES)
+                    List(renderer.pageCount) { 0 }
+                }
+            } else splitTxtIntoPages(file.readText(Charsets.UTF_8)).map(::countWords)
+            return SoloMaterial(id, shared.name, file.absolutePath, if (pdf) "application/pdf" else "text/plain", pdf, counts.size, counts, backendId, addedAtMs = System.currentTimeMillis()).also(store::saveMaterial)
+        } catch (e: Exception) { file.delete(); throw e }
+    }
 
     private fun ContentResolver.displayName(uri: Uri): String? = query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
         if (cursor.moveToFirst()) cursor.getString(0) else null

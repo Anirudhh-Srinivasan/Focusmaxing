@@ -46,7 +46,9 @@ class FakeRepositories : AuthRepository, UserRepository, RoomRepository, FriendR
     override suspend fun claimUsername(uid: String, username: String): UserProfile {
         require(username.matches(Regex("^[a-z0-9_]{3,20}$"))) { "Use 3–20 lowercase letters, numbers, or underscores." }
         require(profiles.values.none { it.uid != uid && it.username == username }) { "That username is already taken." }
-        val profile = (profiles[uid] ?: UserProfile(uid, "", false)).copy(username = username)
+        val previous = profiles[uid]
+        require(previous == null || previous.username.isBlank() || previous.username == username) { "This account already has a username." }
+        val profile = (previous ?: UserProfile(uid, "", guest)).copy(username = username)
         profiles[uid] = profile; users.value = profiles.toMap(); return profile
     }
     override suspend fun searchUsername(username: String) = profiles.values.firstOrNull { it.username == username }
@@ -65,6 +67,7 @@ class FakeRepositories : AuthRepository, UserRepository, RoomRepository, FriendR
     override suspend fun joinRoom(code: String): Room {
         val userId = uid ?: error("Please sign in again.")
         val room = rooms.value[code.uppercase()] ?: error("No room found with that code.")
+        require(room.status == "waiting") { "This room is no longer open." }
         require(room.players.any { it.uid == userId } || room.players.size < room.capacity) { "This room is full." }
         val profile = profiles[userId] ?: ensureProfile(userId, guest)
         val updated = if (room.players.any { it.uid == userId }) room else room.copy(players = room.players + RoomPlayer(userId, profile.username, profile.rank, System.currentTimeMillis()), playerCount = room.players.size + 1)
@@ -72,6 +75,8 @@ class FakeRepositories : AuthRepository, UserRepository, RoomRepository, FriendR
     }
     override suspend fun leaveRoom(code: String) {
         val room = rooms.value[code] ?: return
+        if (room.players.none { it.uid == uid }) return
+        require(room.status == "waiting") { "Use the session screen to forfeit a battle." }
         val remaining = room.players.filterNot { it.uid == uid }
         rooms.value = if (remaining.isEmpty()) rooms.value - code else rooms.value + (code to room.copy(hostId = if (room.hostId == uid) remaining.first().uid else room.hostId, players = remaining, playerCount = remaining.size))
     }
@@ -83,10 +88,15 @@ class FakeRepositories : AuthRepository, UserRepository, RoomRepository, FriendR
         val sender = uid ?: error("Please sign in again.")
         val target = searchUsername(username) ?: error("No user found with that username.")
         require(target.uid != sender) { "You can't add yourself." }
-        requests.value = requests.value + FriendRequest("r${sequence.incrementAndGet()}", sender, profiles[sender]?.username.orEmpty(), target.uid, target.username)
+        require(!target.isGuest) { "Guest accounts must upgrade before adding friends." }
+        if (target.uid in friendIds.value[sender].orEmpty()) return
+        val id = "${sender}_${target.uid}"
+        if (requests.value.any { it.id == id }) return
+        requests.value = requests.value + FriendRequest(id, sender, profiles[sender]?.username.orEmpty(), target.uid, target.username)
     }
     override suspend fun respond(requestId: String, accept: Boolean) {
         val request = requests.value.firstOrNull { it.id == requestId } ?: return
+        require(request.toUid == uid) { "This request belongs to another account." }
         if (accept) {
             val current = uid ?: return
             friendIds.value = friendIds.value + (current to (friendIds.value[current].orEmpty() + request.fromUid)) + (request.fromUid to (friendIds.value[request.fromUid].orEmpty() + current))
@@ -101,6 +111,7 @@ class FakeRepositories : AuthRepository, UserRepository, RoomRepository, FriendR
     override fun observeFriends(): Flow<List<UserProfile>> = friendIds.map { ids -> ids[uid].orEmpty().mapNotNull { profiles[it] } }
 
     override suspend fun finishSession(uid: String, session: SoloSessionRecord): SoloSessionRecord {
+        require(uid == currentUserId) { "Your account changed." }
         soloSessions.value[uid].orEmpty().firstOrNull { it.sessionId == session.sessionId }?.let { return it }
         val profile = profiles[uid] ?: error("Your profile is unavailable.")
         val result = SoloSessionAccounting.award(profile, session)

@@ -79,15 +79,29 @@ fun SoloStudyScreen(viewModel: SoloViewModel, onBack: () -> Unit) {
         SoloPhase.READER -> {
             val active = state.activeSession
             if (active == null) ErrorSoloScreen("No active session found.", onBack)
-            else ReaderScreen(active.material, state.remainingSeconds, active.currentPage, viewModel::updateCurrentPage, { confirmLeave = true }, state.error, state.loading)
+            else ReaderScreen(active.material, state.remainingSeconds, active.currentPage, viewModel::updateCurrentPage, { confirmLeave = true }, state.error, state.loading, viewModel::pauseSession)
+        }
+        SoloPhase.PAUSED -> {
+            Column(Modifier.fillMaxSize().windowInsetsPadding(safeWindowInsets()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Text(if (state.activeSession?.startConfirmed == false) "CONNECT SESSION" else "SESSION PAUSED", color = ArcadeColors.Accent, style = MaterialTheme.typography.headlineSmall)
+                Text("Study time stays paused while you are away. Resume when you are ready to read.", color = ArcadeColors.TextMuted)
+                if (state.activeSession?.pausePending == true) Text("Pause is waiting for server confirmation. Reconnect before resuming.", color = ArcadeColors.Warning)
+                state.error?.let { InlineError(it) }
+                PixelButton(if (state.activeSession?.isAbandoned == true) "RETRY FINISH" else if (state.activeSession?.startConfirmed == false) "RETRY START" else "RESUME STUDY", viewModel::resumeSession, Modifier.fillMaxWidth(), loading = state.loading)
+                PixelButton("LEAVE SESSION", { confirmLeave = true }, Modifier.fillMaxWidth(), kind = PixelButtonKind.Secondary, enabled = !state.loading)
+            }
         }
         SoloPhase.CHECKPOINT -> {
             val active = state.activeSession
             if (active == null) ErrorSoloScreen("The checkpoint session is unavailable.", onBack)
-            else CheckpointScreen(active.material.pageCount, active.segmentFromPage.coerceIn(1, active.material.pageCount), active.currentPage.coerceIn(1, active.material.pageCount), active.checkpointIsFinal, active.checkpointActiveElapsedMs?.let { (it - active.segmentStartActiveMs).coerceAtLeast(0) / 1000L } ?: 0L, state.loading, state.error, viewModel::submitCheckpoint, { confirmLeave = true })
+            else CheckpointScreen(active.material.pageCount, active.segmentFromPage.coerceIn(1, active.material.pageCount), active.currentPage.coerceIn(1, active.material.pageCount), active.checkpointIsFinal, active.checkpointActiveElapsedMs?.let { (it - active.segmentStartActiveMs).coerceAtLeast(0) / 1000L } ?: 0L, state.loading, state.error, viewModel::submitCheckpoint, { confirmLeave = true }, active.checkpointSubmission)
         }
-        SoloPhase.SEGMENT_RESULT -> SegmentResultScreen(state.lastSegment, state.isFakeAi, viewModel::continueAfterSegment)
-        SoloPhase.RESULTS -> SessionResultsScreen(state.completedSession, viewModel::runItBack, onBack)
+        SoloPhase.SEGMENT_RESULT -> Column {
+            state.error?.let { InlineError(it) }
+            if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            SegmentResultScreen(state.lastSegment, state.isFakeAi, viewModel::continueAfterSegment)
+        }
+        SoloPhase.RESULTS -> SessionResultsScreen(state.completedSession, viewModel::runItBack, onBack, state.rankedRoom, viewModel.currentUserId, viewModel::refreshRankedResults, state.loading, state.error)
     }
     if (confirmLeave) PixelDialog(onDismissRequest = { confirmLeave = false }, title = "LEAVE THIS SESSION?", confirmButton = { PixelButton("LEAVE", { confirmLeave = false; viewModel.leaveSession(onBack) }, kind = PixelButtonKind.Danger) }, dismissButton = { PixelButton("KEEP GOING", { confirmLeave = false }, kind = PixelButtonKind.Secondary) }) {
         Text("Your scored checkpoints are saved. The current unfinished segment will be lost.", color = ArcadeColors.Text, style = MaterialTheme.typography.bodyMedium)
@@ -95,6 +109,12 @@ fun SoloStudyScreen(viewModel: SoloViewModel, onBack: () -> Unit) {
 }
 
 @Composable private fun SetupScreen(viewModel: SoloViewModel, state: SoloUiState, topic: String, onTopic: (String) -> Unit, duration: Int, onDuration: (Int) -> Unit, startPage: String, onStartPage: (String) -> Unit, pick: (Array<String>) -> Unit, onBack: () -> Unit, context: android.content.Context, requestPermission: (String) -> Unit, notificationsUnavailable: Boolean) {
+    var confirmRecovery by remember { mutableStateOf(false) }
+    if (confirmRecovery) PixelDialog({ confirmRecovery = false }, "END UNFINISHED SESSION?", confirmButton = {
+        PixelButton("END AND SAVE", { confirmRecovery = false; viewModel.finishUnfinishedServerSession() }, kind = PixelButtonKind.Danger)
+    }, dismissButton = { PixelButton("CANCEL", { confirmRecovery = false }, kind = PixelButtonKind.Secondary) }) {
+        Text("Use this after reinstalling or losing local session data. This ends any unfinished session on this account, including another device. Graded checkpoints are saved; a ranked session is forfeited.", color = ArcadeColors.TextMuted)
+    }
     Column(Modifier.fillMaxSize().windowInsetsPadding(safeWindowInsets()).verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         TextButton(onClick = onBack) { Text("← HOME", color = ArcadeColors.TextMuted) }
         Text("SOLO BATTLE", color = ArcadeColors.Accent, style = MaterialTheme.typography.headlineSmall)
@@ -134,6 +154,7 @@ fun SoloStudyScreen(viewModel: SoloViewModel, onBack: () -> Unit) {
             viewModel.prepareSession(topic, duration, startPage.toIntOrNull() ?: -1)
         }, Modifier.fillMaxWidth(), loading = state.loading)
         if (state.activeSession != null) PixelButton("RESUME ACTIVE SESSION", viewModel::openSolo, Modifier.fillMaxWidth(), kind = PixelButtonKind.Secondary)
+        if (!state.isFakeAi && state.activeSession == null) TextButton(onClick = { confirmRecovery = true }, enabled = !state.loading) { Text("Recover / end a lost server session", color = ArcadeColors.TextMuted) }
         PixelCard(Modifier.fillMaxWidth()) {
             Text("RECENT RUNS", color = ArcadeColors.Text, style = MaterialTheme.typography.titleMedium)
             if (state.historyLoading && state.recentSessions.isEmpty()) PixelLoadingIndicator(contentDescription = "Loading recent sessions")
@@ -145,6 +166,7 @@ fun SoloStudyScreen(viewModel: SoloViewModel, onBack: () -> Unit) {
                 Text(session.topic, color = ArcadeColors.Text, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text("${session.materialName} · ${java.text.SimpleDateFormat("MMM d, yyyy", java.util.Locale.getDefault()).format(java.util.Date(session.endedAtMs))}", color = ArcadeColors.TextMuted, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text("${session.totalPoints} XP · ${session.totalWordsCovered} words${if (session.abandoned) " · left early" else ""}", color = ArcadeColors.Text, style = MaterialTheme.typography.bodySmall)
+                PixelButton("VIEW RESULTS", { viewModel.openHistorySession(session) }, kind = PixelButtonKind.Secondary, enabled = !state.loading)
             }
         }
     }
@@ -160,9 +182,19 @@ fun SoloStudyScreen(viewModel: SoloViewModel, onBack: () -> Unit) {
     Box(Modifier.fillMaxSize().windowInsetsPadding(safeWindowInsets()), contentAlignment = Alignment.Center) { Text(seconds.toString(), color = ArcadeColors.Accent, style = MaterialTheme.typography.displayLarge) }
 }
 
-@Composable private fun ReaderScreen(material: SoloMaterial, remaining: Long, currentPage: Int, onCurrentPage: (Int) -> Unit, onLeaveRequested: () -> Unit, error: String?, leaving: Boolean) {
+@Composable private fun ReaderScreen(material: SoloMaterial, remaining: Long, currentPage: Int, onCurrentPage: (Int) -> Unit, onLeaveRequested: () -> Unit, error: String?, leaving: Boolean, onPause: () -> Unit) {
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = (currentPage - 1).coerceIn(0, material.pageCount - 1))
-    val textResult by produceState<Result<List<String>>>(Result.success(emptyList()), material.localId) { value = if (material.isPdf) Result.success(emptyList()) else runCatching { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { SoloMaterialFiles.splitTxtIntoPages(File(material.localPath).readText(Charsets.UTF_8)) } } }
+    var textResult by remember(material.localId) { mutableStateOf<Result<List<String>>>(Result.success(emptyList())) }
+    LaunchedEffect(material.localId) {
+        val loaded: Result<List<String>> = try {
+            val pages = if (material.isPdf) emptyList() else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                SoloMaterialFiles.splitTxtIntoPages(File(material.localPath).readText(Charsets.UTF_8))
+            }
+            Result.success(pages)
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) { Result.failure(e) }
+        textResult = loaded
+    }
     val textPages = textResult.getOrNull().orEmpty()
     LaunchedEffect(listState) {
         snapshotFlow { val info = listState.layoutInfo; info.visibleItemsInfo.maxByOrNull { item -> (minOf(item.offset + item.size, info.viewportEndOffset) - maxOf(item.offset, info.viewportStartOffset)).coerceAtLeast(0) }?.index }.collect { it?.let { index -> onCurrentPage((index + 1).coerceIn(1, material.pageCount)) } }
@@ -173,6 +205,7 @@ fun SoloStudyScreen(viewModel: SoloViewModel, onBack: () -> Unit) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Text("${remaining / 60}:${(remaining % 60).toString().padStart(2, '0')}", color = ArcadeColors.Text, style = MaterialTheme.typography.titleMedium, fontFamily = PixelHeadingFont)
             Text("$currentPage / ${material.pageCount}", color = ArcadeColors.TextMuted, style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = onPause, enabled = !leaving) { Text("Pause", color = ArcadeColors.Accent) }
             TextButton(onClick = onLeaveRequested, enabled = !leaving) { Text(if (leaving) "Saving…" else "Leave", color = ArcadeColors.TextMuted) }
         }
         error?.takeIf(String::isNotBlank)?.let { Text(it, color = ArcadeColors.Danger, modifier = Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall) }
@@ -195,7 +228,13 @@ fun SoloStudyScreen(viewModel: SoloViewModel, onBack: () -> Unit) {
     val context = LocalContext.current
     val density = androidx.compose.ui.platform.LocalDensity.current
     val screenWidthPx = remember(context, density) { (context.resources.displayMetrics.widthPixels * 2).coerceAtLeast(1200) }
-    val result by produceState<Result<Bitmap?>?>(null, path, pageIndex, retry, screenWidthPx) { value = runCatching { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { PdfBitmapCache.render(path, pageIndex, screenWidthPx) } } }
+    val result by produceState<Result<Bitmap?>?>(null, path, pageIndex, retry, screenWidthPx) {
+        val loaded = try {
+            Result.success(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { PdfBitmapCache.render(path, pageIndex, screenWidthPx) })
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) { Result.failure(e) }
+        value = loaded
+    }
     val bitmap = result?.getOrNull()
     var zoom by remember(path, pageIndex) { mutableFloatStateOf(1f) }
     var panX by remember(path, pageIndex) { mutableFloatStateOf(0f) }
@@ -270,21 +309,34 @@ fun SoloStudyScreen(viewModel: SoloViewModel, onBack: () -> Unit) {
 }
 
 private object PdfBitmapCache {
-    private const val MAX_CACHED_PAGES = 4
-    private val cache = object : LinkedHashMap<String, Bitmap>(MAX_CACHED_PAGES + 1, .75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean {
-            if (size > MAX_CACHED_PAGES) {
-                eldest?.value?.let { if (!it.isRecycled) it.recycle() }
-                return true
-            }
-            return false
-        }
-    }
+    private val cache = LinkedHashMap<String, Bitmap>(5, .75f, true)
     @Synchronized fun render(path: String, page: Int, targetWidth: Int): Bitmap? {
         val key = "$path#$page@$targetWidth"; cache[key]?.takeUnless(Bitmap::isRecycled)?.let { return it }
         val descriptor = ParcelFileDescriptor.open(File(path), ParcelFileDescriptor.MODE_READ_ONLY)
-        val bitmap = descriptor.use { pfd -> PdfRenderer(pfd).use { renderer -> if (page !in 0 until renderer.pageCount) return null; renderer.openPage(page).use { pdfPage -> val width = targetWidth.coerceAtLeast(1200); val height = (width * pdfPage.height.toFloat() / pdfPage.width).roundToInt().coerceAtLeast(1); Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { output -> output.eraseColor(android.graphics.Color.WHITE); pdfPage.render(output, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) } } } }
-        cache[key] = bitmap; return bitmap
+        val bitmap = descriptor.use { pfd ->
+            PdfRenderer(pfd).use { renderer ->
+                require(page in 0 until renderer.pageCount) { "PDF page is unavailable." }
+                renderer.openPage(page).use { pdfPage ->
+                    val (width, height) = PdfRenderSizing.size(pdfPage.width, pdfPage.height, targetWidth)
+                    Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { output ->
+                        try {
+                            output.eraseColor(android.graphics.Color.WHITE)
+                            pdfPage.render(output, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        } catch (error: Exception) { output.recycle(); throw error }
+                    }
+                }
+            }
+        }
+        cache[key] = bitmap
+        var cachedBytes = cache.values.sumOf { it.allocationByteCount.toLong() }
+        val iterator = cache.entries.iterator()
+        while (cachedBytes > SoloConstants.PDF_BITMAP_CACHE_BYTES && iterator.hasNext()) {
+            cachedBytes -= iterator.next().value.allocationByteCount
+            iterator.remove()
+            // Compose may still display an evicted bitmap. Let GC free it only
+            // after all image references are gone; recycling here can crash draws.
+        }
+        return bitmap
     }
 }
 
@@ -333,11 +385,11 @@ private object PdfBitmapCache {
 @Preview(showBackground = true, backgroundColor = 0xFF0B0D10)
 @Composable private fun RankUpPreview() = FocusmaxxingTheme { PixelDialog({}, "RANK UP!", confirmButton = { PixelButton("LET'S GO", {}) }) { Text("You crossed into Silver."); RankBadge("Silver", Modifier.fillMaxWidth(), RankBadgeSize.Large) } }
 
-@Composable private fun CheckpointScreen(pageCount: Int, defaultFrom: Int, defaultTo: Int, isFinal: Boolean, activeSeconds: Long, loading: Boolean, error: String?, onSubmit: (Int, Int, String, Boolean) -> Unit, onLeave: () -> Unit) {
-    var from by remember(defaultFrom) { mutableStateOf(defaultFrom.toString()) }
-    var to by remember(defaultTo) { mutableStateOf(defaultTo.toString()) }
-    var summary by remember { mutableStateOf("") }
-    var nothing by remember { mutableStateOf(false) }
+@Composable private fun CheckpointScreen(pageCount: Int, defaultFrom: Int, defaultTo: Int, isFinal: Boolean, activeSeconds: Long, loading: Boolean, error: String?, onSubmit: (Int, Int, String, Boolean) -> Unit, onLeave: () -> Unit, submission: CheckpointSubmission? = null) {
+    var from by remember(defaultFrom) { mutableStateOf((submission?.fromPage ?: defaultFrom).toString()) }
+    var to by remember(defaultTo) { mutableStateOf((submission?.toPage ?: defaultTo).toString()) }
+    var summary by remember { mutableStateOf(submission?.summary.orEmpty()) }
+    var nothing by remember { mutableStateOf(submission?.nothingCovered ?: false) }
     val wordCount = remember(summary) { Regex("\\b[\\w'-]+\\b").findAll(summary).count() }
     val validWords = wordCount in SoloConstants.MIN_RECALL_WORDS..SoloConstants.MAX_RECALL_WORDS
     Column(Modifier.fillMaxSize().windowInsetsPadding(safeWindowInsets()).verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -347,20 +399,21 @@ private object PdfBitmapCache {
         PixelCard(Modifier.fillMaxWidth()) {
             Text("PAGES COVERED", color = ArcadeColors.Text, style = MaterialTheme.typography.titleMedium); Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                PixelTextField(from, { from = it.filter(Char::isDigit) }, "FROM", Modifier.weight(1f), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
-                PixelTextField(to, { to = it.filter(Char::isDigit) }, "TO", Modifier.weight(1f), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                PixelTextField(from, { from = it.filter(Char::isDigit) }, "FROM", Modifier.weight(1f), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, enabled = !loading && submission == null)
+                PixelTextField(to, { to = it.filter(Char::isDigit) }, "TO", Modifier.weight(1f), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, enabled = !loading && submission == null)
             }
             Text("Pages 1–$pageCount · up to ${SoloConstants.MAX_PAGES_PER_CHECKPOINT} pages", color = ArcadeColors.TextMuted, style = MaterialTheme.typography.bodySmall)
-            Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(nothing, { nothing = it }, colors = CheckboxDefaults.colors(checkedColor = ArcadeColors.Accent, uncheckedColor = ArcadeColors.TextMuted)); Text("I didn't cover anything", color = ArcadeColors.Text) }
+            Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(nothing, { nothing = it }, enabled = !loading && submission == null, colors = CheckboxDefaults.colors(checkedColor = ArcadeColors.Accent, uncheckedColor = ArcadeColors.TextMuted)); Text("I didn't cover anything", color = ArcadeColors.Text) }
         }
         PixelCard(Modifier.fillMaxWidth(), accent = if (validWords) ArcadeColors.Accent else null) {
             Text("QUICK RECALL", color = ArcadeColors.Text, style = MaterialTheme.typography.titleMedium); Spacer(Modifier.height(8.dp))
-            PixelTextField(summary, { value -> if (Regex("\\b[\\w'-]+\\b").findAll(value).count() <= SoloConstants.MAX_RECALL_WORDS) summary = value }, "WHAT DID YOU LEARN?", placeholder = "Write 2–4 sentences…", supportingMessage = "15–150 words", enabled = !nothing, minLines = 4)
+            PixelTextField(summary, { value -> if (Regex("\\b[\\w'-]+\\b").findAll(value).count() <= SoloConstants.MAX_RECALL_WORDS) summary = value }, "WHAT DID YOU LEARN?", placeholder = "Write 2–4 sentences…", supportingMessage = "15–150 words", enabled = !nothing && !loading && submission == null, minLines = 4)
             Spacer(Modifier.height(8.dp)); PixelProgressBar((wordCount / SoloConstants.MAX_RECALL_WORDS.toFloat()).coerceIn(0f, 1f), Modifier.fillMaxWidth().height(10.dp), segments = 15, color = if (validWords) ArcadeColors.Accent else ArcadeColors.Info, contentDescription = "Recall word count $wordCount of ${SoloConstants.MAX_RECALL_WORDS}")
             Text("$wordCount / ${SoloConstants.MAX_RECALL_WORDS} words${if (validWords) " · good to go" else " · 15 min / 150 max"}", color = if (validWords) ArcadeColors.Accent else ArcadeColors.TextMuted, style = MaterialTheme.typography.labelMedium)
         }
             Text("Study time: ${activeSeconds / 60} min ${activeSeconds % 60} sec", color = ArcadeColors.TextMuted, style = MaterialTheme.typography.bodySmall)
         error?.takeIf(String::isNotBlank)?.let { InlineError(it) }
+        if (submission != null) Text("Retries reuse your saved checkpoint answers and ID.", color = ArcadeColors.TextMuted, style = MaterialTheme.typography.bodySmall)
         PixelButton(if (isFinal) "FINISH SESSION" else "SUBMIT CHECKPOINT", { onSubmit(from.toIntOrNull() ?: -1, to.toIntOrNull() ?: -1, summary, nothing) }, Modifier.fillMaxWidth(), loading = loading)
         PixelButton("LEAVE SESSION", onLeave, Modifier.fillMaxWidth(), kind = PixelButtonKind.Secondary, enabled = !loading)
     }
@@ -386,7 +439,7 @@ private object PdfBitmapCache {
     }
 }
 
-@Composable private fun SessionResultsScreen(session: SoloSessionRecord?, onRunItBack: () -> Unit, onBack: () -> Unit) {
+@Composable private fun SessionResultsScreen(session: SoloSessionRecord?, onRunItBack: () -> Unit, onBack: () -> Unit, room: com.topdawg.focusmaxxing.data.Room? = null, myUid: String? = null, onRefreshRanked: () -> Unit = {}, loading: Boolean = false, error: String? = null) {
     if (session == null) return ErrorSoloScreen("The saved session result is unavailable.", onBack)
     val xpBefore = (session.xpAfter - session.totalPoints).coerceAtLeast(0)
     val oldRank = SoloScoring.rankForXp(xpBefore)
@@ -399,6 +452,32 @@ private object PdfBitmapCache {
     LazyColumn(Modifier.fillMaxSize().windowInsetsPadding(safeWindowInsets()).padding(16.dp), contentPadding = PaddingValues(bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item { Text("SESSION COMPLETE", color = ArcadeColors.Accent, style = MaterialTheme.typography.headlineSmall) }
         item { Text("$displayedPoints XP earned · ${session.totalWordsCovered} words · ${session.interruptions} interruptions", color = ArcadeColors.Text, style = MaterialTheme.typography.bodyMedium) }
+        session.dawgScore?.let { score -> item {
+            PixelCard(Modifier.fillMaxWidth(), accent = ArcadeColors.Info) {
+                Text("DAWGSCORE ${"%.1f".format(score)} / 100", color = ArcadeColors.Info, style = MaterialTheme.typography.titleMedium)
+                val completion = session.completionScore
+                val recall = session.recallScore
+                val consistency = session.consistencyScore
+                if (completion != null && recall != null && consistency != null) {
+                    Text("50% completion: ${"%.1f".format(completion)}\n30% recall: ${"%.1f".format(recall)}\n20% consistency: ${"%.1f".format(consistency)}", color = ArcadeColors.TextMuted)
+                }
+                Text("Server-observed time and graded recall. Scores cannot prove someone studied.", color = ArcadeColors.TextMuted, style = MaterialTheme.typography.bodySmall)
+            }
+        } }
+        if (session.roomCode != null) item {
+            PixelCard(Modifier.fillMaxWidth(), accent = ArcadeColors.Gold) {
+                Text("RANKED RESULTS", color = ArcadeColors.Gold, style = MaterialTheme.typography.titleMedium)
+                val delta = room?.battleRpDeltas?.get(myUid)
+                Text(if (delta == null) "Waiting for every frozen member to finish or forfeit." else "${if (delta >= 0) "+" else ""}$delta RP", color = ArcadeColors.Text)
+                room?.battleMemberIds?.forEach { uid ->
+                    val name = room.players.firstOrNull { it.uid == uid }?.username ?: if (uid == myUid) "You" else "Player"
+                    val result = room.battleResults[uid]
+                    Text("$name · ${if (result == null) "studying" else if (result.abandoned) "forfeit" else "${result.dawgScore} DawgScore"}${room.battleRpDeltas[uid]?.let { " · ${if (it >= 0) "+" else ""}$it RP" }.orEmpty()}", color = ArcadeColors.TextMuted)
+                }
+                PixelButton("REFRESH RANKED RESULTS", onRefreshRanked, Modifier.fillMaxWidth(), kind = PixelButtonKind.Secondary, loading = loading)
+            }
+        }
+        error?.let { item { InlineError(it) } }
         item {
             PixelCard(Modifier.fillMaxWidth(), accent = ArcadeColors.Accent) {
                 RankBadge(progress.rank.label, size = RankBadgeSize.Medium)
@@ -417,7 +496,7 @@ private object PdfBitmapCache {
                 Text(segment.feedback, color = ArcadeColors.Text, style = MaterialTheme.typography.bodySmall)
             }
         }
-        item { PixelButton("RUN IT BACK", onRunItBack, Modifier.fillMaxWidth()) }
+        if (session.roomCode == null) item { PixelButton("RUN IT BACK", onRunItBack, Modifier.fillMaxWidth()) }
         item { PixelButton("BACK TO HOME", onBack, Modifier.fillMaxWidth(), kind = PixelButtonKind.Secondary) }
     }
     if (showRankUp) PixelDialog(onDismissRequest = { showRankUp = false }, title = "RANK UP!", confirmButton = { PixelButton("LET'S GO", { showRankUp = false }) }) {

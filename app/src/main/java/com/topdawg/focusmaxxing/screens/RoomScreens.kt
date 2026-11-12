@@ -35,14 +35,20 @@ import com.topdawg.focusmaxxing.ui.components.*
 import com.topdawg.focusmaxxing.ui.theme.*
 import com.topdawg.focusmaxxing.viewmodels.LobbyViewModel
 import com.topdawg.focusmaxxing.ui.theme.FocusmaxxingTheme
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
+import com.topdawg.focusmaxxing.solo.SoloViewModel
 
 @Composable
 fun CreateLobbyScreen(viewModel: LobbyViewModel, onLobbyCreated: (String) -> Unit, onBack: () -> Unit) {
     var name by remember { mutableStateOf("") }
     var isPublic by remember { mutableStateOf(true) }
     val state by viewModel.uiState.collectAsState()
+    BackHandler(enabled = state.loading) { }
     LaunchedEffect(Unit) { viewModel.clearError() }
-    PixelScaffold(title = "Create lobby", onBack = onBack) { padding ->
+    PixelScaffold(title = "Create lobby", onBack = { if (!state.loading) onBack() }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).imePadding().padding(ArcadeDimens.Space4).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(ArcadeDimens.Space4)) {
             Text("SET THE STAGE", color = ArcadeColors.Accent, style = MaterialTheme.typography.headlineSmall)
             PixelCard(Modifier.fillMaxWidth(), accent = ArcadeColors.Accent) {
@@ -75,8 +81,9 @@ fun CreateLobbyScreen(viewModel: LobbyViewModel, onLobbyCreated: (String) -> Uni
 fun JoinLobbyScreen(viewModel: LobbyViewModel, onJoined: (String) -> Unit, onBack: () -> Unit) {
     var code by remember { mutableStateOf("") }
     val state by viewModel.uiState.collectAsState()
+    BackHandler(enabled = state.loading) { }
     LaunchedEffect(Unit) { viewModel.clearError() }
-    PixelScaffold(title = "Join lobby", onBack = onBack) { padding ->
+    PixelScaffold(title = "Join lobby", onBack = { if (!state.loading) onBack() }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).imePadding().padding(ArcadeDimens.Space4), verticalArrangement = Arrangement.Center) {
             PixelCard(Modifier.fillMaxWidth(), accent = ArcadeColors.Accent) {
                 Text("GOT A CODE?", color = ArcadeColors.Accent, style = MaterialTheme.typography.headlineSmall)
@@ -92,11 +99,28 @@ fun JoinLobbyScreen(viewModel: LobbyViewModel, onJoined: (String) -> Unit, onBac
 }
 
 @Composable
-fun LobbyScreen(code: String, viewModel: LobbyViewModel, onBackHome: () -> Unit) {
+fun LobbyScreen(code: String, viewModel: LobbyViewModel, solo: SoloViewModel, onStudyReady: () -> Unit, onBackHome: () -> Unit) {
     val state by viewModel.uiState.collectAsState()
+    val soloState by solo.uiState.collectAsState()
     val clipboard = LocalClipboardManager.current
+    var topic by remember(code) { mutableStateOf("") }
+    var duration by remember(code) { mutableIntStateOf(25) }
+    var startPage by remember(code) { mutableStateOf("1") }
+    var confirmForfeit by remember { mutableStateOf(false) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(viewModel::pickMaterial) }
+    val leave = {
+        if (state.room?.status == "studying") confirmForfeit = true
+        else if (state.room?.status == "finished") onBackHome()
+        else if (state.room == null) onBackHome()
+        else viewModel.leaveRoom(code, onBackHome)
+    }
+    BackHandler { if (!state.loading && !soloState.loading) leave() }
     LaunchedEffect(code) { viewModel.observeRoom(code) }
-    PixelScaffold(title = state.room?.name ?: "Waiting room", onBack = onBackHome) { padding ->
+    DisposableEffect(code) { onDispose { viewModel.stopObserving() } }
+    LaunchedEffect(state.room?.status, state.room?.battleMemberIds) {
+        state.room?.takeIf { (it.status == "studying" || (it.status == "finished" && it.battleResults[viewModel.currentUserId]?.sessionId != null)) && viewModel.currentUserId in it.battleMemberIds }?.let { solo.enterRankedRoom(it, onStudyReady) }
+    }
+    PixelScaffold(title = state.room?.name ?: "Waiting room", onBack = { if (!state.loading && !soloState.loading) leave() }) { padding ->
         val room = state.room
         if (room == null) {
             Column(Modifier.fillMaxSize().padding(padding).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -131,10 +155,55 @@ fun LobbyScreen(code: String, viewModel: LobbyViewModel, onBackHome: () -> Unit)
                         Text("WAITING FOR PLAYER ${index + 1}...", color = ArcadeColors.TextMuted, style = MaterialTheme.typography.labelLarge)
                     }
                 }
+                if (room.status == "waiting" && room.hostId == viewModel.currentUserId) item {
+                    PixelCard(Modifier.fillMaxWidth(), accent = ArcadeColors.Accent) {
+                        Text("RANKED BATTLE", color = ArcadeColors.Accent, style = MaterialTheme.typography.titleMedium)
+                        Text("All 2–3 players must have upgraded accounts. Everyone studies the identical original file.", color = ArcadeColors.TextMuted, style = MaterialTheme.typography.bodySmall)
+                        PixelTextField(topic, { topic = it.take(120) }, "TOPIC", enabled = !state.loading, singleLine = true)
+                        Text(state.material?.displayName ?: "Choose a shared PDF or TXT", color = ArcadeColors.TextMuted)
+                        PixelButton("CHOOSE PDF / TXT", { picker.launch(arrayOf("application/pdf", "text/plain")) }, Modifier.fillMaxWidth(), kind = PixelButtonKind.Secondary, enabled = !state.loading)
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(25, 45, 60, 90).forEach { minutes ->
+                                FilterChip(selected = duration == minutes, onClick = { if (!state.loading) duration = minutes }, label = { Text("$minutes MIN") })
+                            }
+                        }
+                        PixelTextField(startPage, { startPage = it.filter(Char::isDigit).take(3) }, "START PAGE", enabled = !state.loading, singleLine = true)
+                        PixelButton("START RANKED BATTLE", { viewModel.startBattle(topic, duration, startPage.toIntOrNull() ?: -1) }, Modifier.fillMaxWidth(), loading = state.loading, enabled = !viewModel.isGuest && room.players.size >= 2 && state.material != null)
+                        if (viewModel.isGuest) Text("Upgrade your account from Home before playing ranked.", color = ArcadeColors.Warning)
+                    }
+                }
+                if (room.status == "waiting" && room.hostId != viewModel.currentUserId) item {
+                    Text("Waiting for the host to choose the shared material and start.", color = ArcadeColors.TextMuted)
+                }
+                if (room.status in listOf("studying", "finished")) item {
+                    PixelCard(Modifier.fillMaxWidth(), accent = ArcadeColors.Info) {
+                        Text(room.battleTopic.orEmpty(), color = ArcadeColors.Text)
+                        Text("${(room.battleDurationSeconds ?: 0) / 60} MIN · frozen shared material", color = ArcadeColors.TextMuted)
+                        if (room.status == "finished") {
+                            Text("BATTLE SETTLED · ${room.battleRpDeltas[viewModel.currentUserId] ?: 0} RP", color = ArcadeColors.Gold)
+                            room.battleMemberIds.forEach { uid ->
+                                val player = room.players.firstOrNull { it.uid == uid }?.username ?: "Player"
+                                val result = room.battleResults[uid]
+                                Text("$player · ${if (result?.abandoned == true) "forfeit" else result?.dawgScore ?: "waiting"} · ${room.battleRpDeltas[uid] ?: 0} RP", color = ArcadeColors.TextMuted)
+                            }
+                        }
+                        if (room.status == "studying" || room.battleResults[viewModel.currentUserId]?.sessionId != null) PixelButton("OPEN BATTLE", { solo.enterRankedRoom(room, onStudyReady) }, Modifier.fillMaxWidth(), loading = soloState.loading)
+                        if (room.status == "studying") {
+                            Text("Absent members forfeit after the server's room deadline.", color = ArcadeColors.TextMuted, style = MaterialTheme.typography.bodySmall)
+                            PixelButton("REFRESH / SETTLE BATTLE", { viewModel.refreshBattle(code) }, Modifier.fillMaxWidth(), kind = PixelButtonKind.Secondary, loading = state.loading)
+                        }
+                    }
+                }
             }
             state.error?.let { InlineError(it); Spacer(Modifier.height(8.dp)) }
-            PixelButton("LEAVE ROOM", { viewModel.leaveRoom(code, onBackHome) }, Modifier.fillMaxWidth(), kind = PixelButtonKind.Secondary, loading = state.loading)
+            soloState.error?.let { InlineError(it); Spacer(Modifier.height(8.dp)) }
+            PixelButton(if (room.status == "studying") "FORFEIT BATTLE" else "LEAVE ROOM", leave, Modifier.fillMaxWidth(), kind = PixelButtonKind.Secondary, loading = state.loading || soloState.loading)
         }
+    }
+    if (confirmForfeit) PixelDialog({ confirmForfeit = false }, "FORFEIT BATTLE?", confirmButton = {
+        PixelButton("FORFEIT", { confirmForfeit = false; state.room?.let { solo.forfeitRankedRoom(it, onStudyReady) } }, kind = PixelButtonKind.Danger)
+    }, dismissButton = { PixelButton("STAY", { confirmForfeit = false }, kind = PixelButtonKind.Secondary) }) {
+        Text("The server records a forfeit. Ranked RP settles when all frozen members finish or forfeit.", color = ArcadeColors.TextMuted)
     }
 }
 

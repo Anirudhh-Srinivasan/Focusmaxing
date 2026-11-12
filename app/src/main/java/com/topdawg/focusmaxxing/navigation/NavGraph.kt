@@ -62,15 +62,17 @@ fun NavGraph(navController: NavHostController, homeViewModel: HomeViewModel, lob
                 onSolo = { soloViewModel.openSolo(); navController.navigate(Screen.Solo.route) },
                 onSignOut = { authViewModel.signOut() })
         }
-        composable(Screen.CreateLobby.route) { CreateLobbyScreen(lobbyViewModel, { navController.navigate(Screen.Lobby.createRoute(it)) }, { navController.popBackStack() }) }
-        composable(Screen.JoinLobby.route) { JoinLobbyScreen(lobbyViewModel, { navController.navigate(Screen.Lobby.createRoute(it)) }, { navController.popBackStack() }) }
+        composable(Screen.CreateLobby.route) { CreateLobbyScreen(lobbyViewModel, { navController.navigate(Screen.Lobby.createRoute(it)) { popUpTo(Screen.Home.route); launchSingleTop = true } }, { navController.popBackStack() }) }
+        composable(Screen.JoinLobby.route) { JoinLobbyScreen(lobbyViewModel, { navController.navigate(Screen.Lobby.createRoute(it)) { popUpTo(Screen.Home.route); launchSingleTop = true } }, { navController.popBackStack() }) }
         composable(Screen.Lobby.route, arguments = listOf(navArgument("roomCode") { type = NavType.StringType })) { entry ->
-            LobbyScreen(entry.arguments?.getString("roomCode").orEmpty(), lobbyViewModel) { navController.navigate(Screen.Home.route) { popUpTo(Screen.Home.route) { inclusive = false }; launchSingleTop = true } }
+            LobbyScreen(entry.arguments?.getString("roomCode").orEmpty(), lobbyViewModel, soloViewModel,
+                onStudyReady = { navController.navigate(Screen.Solo.route) { popUpTo(Screen.Home.route); launchSingleTop = true } },
+                onBackHome = { navController.navigate(Screen.Home.route) { popUpTo(Screen.Home.route) { inclusive = false }; launchSingleTop = true } })
         }
         composable(Screen.Friends.route) { FriendsScreen(friendsViewModel, false, { navController.popBackStack() }, { showUpgrade = true }) }
         composable(Screen.Requests.route) { FriendsScreen(friendsViewModel, true, { navController.popBackStack() }, { showUpgrade = true }) }
         composable(Screen.Solo.route) {
-            SoloStudyScreen(soloViewModel, onBack = { navController.popBackStack() })
+            SoloStudyScreen(soloViewModel, onBack = { navController.navigate(Screen.Home.route) { popUpTo(Screen.Home.route); launchSingleTop = true } })
         }
     }
         if (showUpgrade) UpgradeAccountDialog(authViewModel) { showUpgrade = false }

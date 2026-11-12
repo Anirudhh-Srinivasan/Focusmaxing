@@ -37,9 +37,9 @@ fun FriendsScreen(viewModel: FriendsViewModel, requestsOnly: Boolean, onBack: ()
                     PixelButton("LEADERBOARD", { showLeaderboard = true }, Modifier.weight(1f), kind = if (showLeaderboard) PixelButtonKind.Primary else PixelButtonKind.Secondary)
                 }
                 if (showLeaderboard) {
-                    val leaderboard = (listOfNotNull(state.me) + state.friends).distinctBy { it.uid }.sortedByDescending { it.xp }
-                    Text("XP LEADERBOARD", Modifier.padding(vertical = 8.dp), color = ArcadeColors.Text, style = MaterialTheme.typography.titleMedium)
-                    if (state.meLoading && leaderboard.isEmpty()) PixelLoadingIndicator(contentDescription = "Loading leaderboard")
+                    val leaderboard = com.topdawg.focusmaxxing.viewmodels.friendsLeaderboard(state.me, state.friends)
+                    Text("FRIENDS · XP LEADERBOARD", Modifier.padding(vertical = 8.dp), color = ArcadeColors.Text, style = MaterialTheme.typography.titleMedium)
+                    if (state.meLoading || state.friendsLoading) PixelLoadingIndicator(contentDescription = "Loading leaderboard")
                     if (!state.meLoading && state.me == null) InlineError(state.error ?: "Your stats are unavailable.")
                     if (!state.meLoading && state.me != null && state.friends.isEmpty()) Text("Add a few friends and make this leaderboard interesting.", color = ArcadeColors.TextMuted, style = MaterialTheme.typography.bodyMedium)
                     LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -59,12 +59,13 @@ fun FriendsScreen(viewModel: FriendsViewModel, requestsOnly: Boolean, onBack: ()
                         }
                     }
                     Text("YOUR FRIENDS", Modifier.padding(top = 18.dp, bottom = 8.dp), color = ArcadeColors.Text, style = MaterialTheme.typography.titleMedium)
-                    if (!state.loading && state.friends.isEmpty()) Text("No friends yet. Search for someone by username.", color = ArcadeColors.TextMuted)
+                    if (!state.friendsLoading && !state.loading && state.error == null && state.friends.isEmpty()) Text("No friends yet. Search for someone by username.", color = ArcadeColors.TextMuted)
                     LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) { items(state.friends, key = { it.uid }) { FriendRow(it) { viewModel.openProfile(it) } } }
                 }
             } else {
                 Text("INCOMING REQUESTS", Modifier.padding(vertical = 12.dp), color = ArcadeColors.Text, style = MaterialTheme.typography.titleMedium)
-                if (!state.loading && state.requests.isEmpty()) PixelCard(Modifier.fillMaxWidth()) { Text("No incoming requests. Your inbox is clear.", color = ArcadeColors.TextMuted) }
+                if (state.requestsLoading) PixelLoadingIndicator(contentDescription = "Loading requests")
+                if (!state.requestsLoading && !state.loading && state.error == null && state.requests.isEmpty()) PixelCard(Modifier.fillMaxWidth()) { Text("No incoming requests. Your inbox is clear.", color = ArcadeColors.TextMuted) }
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(state.requests, key = { it.id }) { request ->
                         PixelCard(Modifier.fillMaxWidth()) {
@@ -79,10 +80,19 @@ fun FriendsScreen(viewModel: FriendsViewModel, requestsOnly: Boolean, onBack: ()
                 }
             }
             if (state.loading && !requestsOnly && !showLeaderboard) LinearProgressIndicator(Modifier.fillMaxWidth(), color = ArcadeColors.Accent)
-            state.error?.let { Spacer(Modifier.height(8.dp)); InlineError(it) }
+            state.error?.let { Spacer(Modifier.height(8.dp)); InlineError(it); PixelButton("RETRY", viewModel::retry, kind = PixelButtonKind.Secondary, enabled = !state.loading) }
+            state.message?.let { Text(it, color = ArcadeColors.Accent) }
         }
     }
-    state.selectedProfile?.let { ProfileDialog(it, onDismiss = viewModel::closeProfile) }
+    state.selectedProfile?.let { profile ->
+        PixelDialog(onDismissRequest = viewModel::closeProfile, title = "PLAYER PROFILE", confirmButton = {
+            when {
+                profile.uid == state.me?.uid || viewModel.isGuest -> PixelButton("CLOSE", viewModel::closeProfile)
+                state.friends.any { it.uid == profile.uid } -> PixelButton("REMOVE FRIEND", { viewModel.removeFriend(profile.uid) }, kind = PixelButtonKind.Danger, loading = state.loading)
+                else -> PixelButton("ADD FRIEND", { viewModel.sendRequest(profile.username) }, loading = state.loading, enabled = !profile.isGuest)
+            }
+        }, dismissButton = { PixelButton("CLOSE", viewModel::closeProfile, kind = PixelButtonKind.Secondary) }) { StatsCard(profile) }
+    }
 }
 
 @Composable private fun FriendIdentity(profile: UserProfile) {
@@ -124,7 +134,7 @@ fun FriendsScreen(viewModel: FriendsViewModel, requestsOnly: Boolean, onBack: ()
         Text("PLAYER CARD", color = ArcadeColors.TextMuted, style = MaterialTheme.typography.labelLarge)
         Spacer(Modifier.height(8.dp)); Text("@${profile.username}", color = ArcadeColors.Text, style = MaterialTheme.typography.headlineSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Spacer(Modifier.height(12.dp)); RankBadge(rankProgress.rank.label, size = RankBadgeSize.Medium)
-        Text("${profile.xp} XP", color = ArcadeColors.Text, style = MaterialTheme.typography.titleMedium)
+        Text("${profile.xp} XP · ${profile.rp} RP", color = ArcadeColors.Text, style = MaterialTheme.typography.titleMedium)
         if (rankProgress.nextRank != null) {
             PixelProgressBar(rankProgress.progressWithinRank, Modifier.fillMaxWidth().padding(vertical = 8.dp), contentDescription = "Rank progress")
             Text("${rankProgress.xpToNextRank} XP to ${rankProgress.nextRank.label}", color = ArcadeColors.TextMuted, style = MaterialTheme.typography.bodySmall)

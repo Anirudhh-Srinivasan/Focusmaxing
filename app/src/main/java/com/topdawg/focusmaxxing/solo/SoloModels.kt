@@ -58,8 +58,19 @@ data class SoloSessionRecord(
     val abandoned: Boolean,
     val dateKey: String,
     val xpAfter: Int = 0,
-    val rankAfter: String = "Bronze"
+    val rankAfter: String = "Bronze",
+    val dawgScore: Double? = null,
+    val roomCode: String? = null,
+    val completionScore: Double? = null,
+    val recallScore: Double? = null,
+    val consistencyScore: Double? = null
 )
+
+@Serializable
+data class CheckpointSubmission(val checkpointId: String, val fromPage: Int, val toPage: Int, val summary: String, val nothingCovered: Boolean)
+
+@Serializable
+data class SessionClock(val sessionId: String, val startedAtMs: Long = 0L, val activeSeconds: Long? = null, val status: String = "active")
 
 @Serializable
 data class ActiveSoloSession(
@@ -81,7 +92,14 @@ data class ActiveSoloSession(
     val completedSegments: List<SoloSegmentRecord> = emptyList(),
     val checkpointActiveElapsedMs: Long? = null,
     val checkpointIsFinal: Boolean = false,
-    val isAbandoned: Boolean = false
+    val isAbandoned: Boolean = false,
+    val startConfirmed: Boolean = false,
+    val pausePending: Boolean = false,
+    val checkpointId: String? = null,
+    val checkpointSubmission: CheckpointSubmission? = null,
+    val checkpointSubmitted: Boolean = false,
+    val roomCode: String? = null,
+    val serverStartedAtMs: Long? = null
 )
 
 @Serializable

@@ -25,12 +25,37 @@ data class Room(
     val capacity: Int,
     val status: String = "waiting",
     val players: List<RoomPlayer> = emptyList(),
-    val playerCount: Int = players.size
+    val playerCount: Int = players.size,
+    val battleMemberIds: List<String> = emptyList(),
+    val battleMaterialId: String? = null,
+    val battleTopic: String? = null,
+    val battleDurationSeconds: Int? = null,
+    val battleStartPage: Int? = null,
+    val battleRpDeltas: Map<String, Int> = emptyMap(),
+    val battleSettledAtMs: Long? = null,
+    val battleResults: Map<String, BattleResult> = emptyMap()
 )
+
+data class BattleResult(val sessionId: String?, val dawgScore: Double, val abandoned: Boolean)
 
 data class RoomPlayer(val uid: String, val username: String, val rank: String, val joinedAt: Long)
 
 data class FriendRequest(val id: String, val fromUid: String, val fromUsername: String, val toUid: String, val toUsername: String)
+
+fun DocumentSnapshot.toRoom(players: List<RoomPlayer> = emptyList()) = Room(
+    id, getString("name") ?: "Room", getString("hostId") ?: "", getBoolean("isPublic") ?: false,
+    (getLong("capacity") ?: 3).toInt(), getString("status") ?: "waiting", players,
+    (getLong("playerCount") ?: players.size.toLong()).toInt(),
+    (get("battleMemberIds") as? List<*>)?.filterIsInstance<String>().orEmpty(),
+    getString("battleMaterialId"), getString("battleTopic"),
+    getLong("battleDurationSeconds")?.toInt(), getLong("battleStartPage")?.toInt(),
+    (get("battleRpDeltas") as? Map<*, *>)?.entries?.mapNotNull { (k, v) -> if (k is String && v is Number) k to v.toInt() else null }?.toMap().orEmpty(),
+    getLong("battleSettledAtMs"),
+    (get("battleResults") as? Map<*, *>)?.entries?.mapNotNull { (k, v) ->
+        val result = v as? Map<*, *> ?: return@mapNotNull null
+        if (k !is String) null else k to BattleResult(result["sessionId"] as? String, (result["dawgScore"] as? Number)?.toDouble() ?: 0.0, result["abandoned"] as? Boolean ?: false)
+    }?.toMap().orEmpty()
+)
 
 fun DocumentSnapshot.toUserProfile(): UserProfile = UserProfile(
     uid = id,

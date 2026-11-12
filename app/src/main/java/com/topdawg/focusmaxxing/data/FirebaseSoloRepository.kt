@@ -1,42 +1,35 @@
 package com.topdawg.focusmaxxing.data
 
 import com.google.firebase.firestore.DocumentSnapshot
-import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.topdawg.focusmaxxing.solo.SoloConstants
 import com.topdawg.focusmaxxing.solo.SoloSegmentRecord
-import com.topdawg.focusmaxxing.solo.SoloSessionAccounting
+import com.topdawg.focusmaxxing.solo.ActiveSoloSession
+import com.topdawg.focusmaxxing.solo.CheckpointSubmission
 import com.topdawg.focusmaxxing.solo.SoloSessionRecord
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
-import kotlinx.coroutines.tasks.await
 
-class FirebaseSoloRepository(private val db: FirebaseFirestore) : SoloRepository {
+class FirebaseSoloRepository(private val db: FirebaseFirestore, private val backend: SessionBackend, private val auth: AuthRepository) : SoloRepository {
+    private fun requireOwner(uid: String) { check(uid == auth.currentUserId) { "Your account changed. Please sign in again." } }
+    override suspend fun abandonUnfinishedServerSession(uid: String): SoloSessionRecord? {
+        requireOwner(uid)
+        val sessionId = backend.activeSessionId() ?: return null
+        requireOwner(uid)
+        return backend.finish(sessionId, true).also { requireOwner(uid) }
+    }
+    override suspend fun startSession(uid: String, session: ActiveSoloSession) = run { requireOwner(uid); backend.start(session).also { requireOwner(uid) } }
+    override suspend fun pauseSession(uid: String, sessionId: String) = run { requireOwner(uid); backend.pause(sessionId).also { requireOwner(uid) } }
+    override suspend fun resumeSession(uid: String, sessionId: String) = run { requireOwner(uid); backend.resume(sessionId).also { requireOwner(uid) } }
+    override suspend fun scoreCheckpoint(uid: String, session: ActiveSoloSession, submission: CheckpointSubmission) = run { requireOwner(uid); backend.checkpoint(session, submission).also { requireOwner(uid) } }
     override suspend fun finishSession(uid: String, session: SoloSessionRecord): SoloSessionRecord {
-        val userRef = db.collection("users").document(uid)
-        val sessionRef = userRef.collection("sessions").document(session.sessionId)
-        return db.runTransaction { transaction ->
-            val userSnapshot = transaction.get(userRef)
-            val savedSnapshot = transaction.get(sessionRef)
-            if (savedSnapshot.exists()) return@runTransaction savedSnapshot.toSoloSession()
-            if (!userSnapshot.exists()) throw IllegalStateException("Your profile is unavailable.")
-            val accounting = SoloSessionAccounting.award(userSnapshot.toUserProfile(), session)
-            transaction.set(sessionRef, accounting.session.toFirestoreMap())
-            transaction.update(userRef, mapOf(
-                "xp" to accounting.profile.xp,
-                "dawgRank" to accounting.profile.rank,
-                "sessionsPlayed" to accounting.profile.sessionsPlayed,
-                "streak" to accounting.profile.streak,
-                "lastCountedSessionDate" to accounting.profile.lastCountedSessionDate,
-                "soloPointsDate" to accounting.profile.soloPointsDate,
-                "soloPointsToday" to accounting.profile.soloPointsToday
-            ))
-            accounting.session
-        }.await()
+        requireOwner(uid)
+        return backend.finish(session.sessionId, session.abandoned).also { requireOwner(uid) }
     }
 
     override fun observeRecentSessions(uid: String): Flow<List<SoloSessionRecord>> = callbackFlow {
+        requireOwner(uid)
         val listener = db.collection("users").document(uid).collection("sessions")
             .orderBy("endedAtMs", com.google.firebase.firestore.Query.Direction.DESCENDING)
             .limit(SoloConstants.HISTORY_LIMIT.toLong())
@@ -46,48 +39,6 @@ class FirebaseSoloRepository(private val db: FirebaseFirestore) : SoloRepository
             }
         awaitClose { listener.remove() }
     }
-
-    private fun SoloSessionRecord.toFirestoreMap(): Map<String, Any?> = mapOf(
-        "sessionId" to sessionId,
-        "topic" to topic,
-        "materialId" to materialId,
-        "materialName" to materialName,
-        "startedAtMs" to startedAtMs,
-        "endedAtMs" to endedAtMs,
-        "durationSeconds" to durationSeconds,
-        "activeSeconds" to activeSeconds,
-        "startPage" to startPage,
-        "lastPageReached" to lastPageReached,
-        "segments" to segments.map { segment -> mapOf(
-            "fromPage" to segment.fromPage,
-            "toPage" to segment.toPage,
-            "pagesCovered" to segment.pagesCovered,
-            "wordsCovered" to segment.wordsCovered,
-            "activeSeconds" to segment.activeSeconds,
-            "recallScore" to segment.recallScore,
-            "paceWpm" to segment.paceWpm,
-            "interruptions" to segment.interruptions,
-            "points" to segment.points,
-            "pagesReflected" to segment.pagesReflected,
-            "pageWordCounts" to segment.pageWordCounts,
-            "cappedWords" to segment.cappedWords,
-            "recallFactor" to segment.recallFactor,
-            "focusFactor" to segment.focusFactor,
-            "feedback" to segment.feedback,
-            "keyPointsMissed" to segment.keyPointsMissed,
-            "didNotCoverAnything" to segment.didNotCoverAnything
-        ) },
-        "totalWordsCovered" to totalWordsCovered,
-        "interruptions" to interruptions,
-        "rawPoints" to rawPoints,
-        "totalPoints" to totalPoints,
-        "counted" to counted,
-        "abandoned" to abandoned,
-        "dateKey" to dateKey,
-        "xpAfter" to xpAfter,
-        "rankAfter" to rankAfter,
-        "updatedAt" to FieldValue.serverTimestamp()
-    )
 
     private fun DocumentSnapshot.toSoloSession(): SoloSessionRecord {
         val segmentMaps = get("segments") as? List<*> ?: emptyList<Any>()
@@ -132,7 +83,12 @@ class FirebaseSoloRepository(private val db: FirebaseFirestore) : SoloRepository
             abandoned = getBoolean("abandoned") ?: false,
             dateKey = getString("dateKey") ?: "1970-01-01",
             xpAfter = (getLong("xpAfter") ?: 0L).toInt(),
-            rankAfter = getString("rankAfter") ?: "Bronze"
+            rankAfter = getString("rankAfter") ?: "Bronze",
+            dawgScore = (get("dawgScore") as? Number)?.toDouble(),
+            roomCode = getString("roomCode"),
+            completionScore = (get("completionScore") as? Number)?.toDouble(),
+            recallScore = (get("recallScore") as? Number)?.toDouble(),
+            consistencyScore = (get("consistencyScore") as? Number)?.toDouble()
         )
     }
 

@@ -34,6 +34,11 @@ class FirebaseAuthRepository(private val auth: FirebaseAuth) : AuthRepository {
         val user = auth.currentUser ?: error("Please sign in again.")
         user.linkWithCredential(GoogleAuthProvider.getCredential(idToken, null)).await()
     }
+    override suspend fun refreshIdToken() {
+        val user = auth.currentUser ?: error("Please sign in again.")
+        user.reload().await()
+        user.getIdToken(true).await()
+    }
     override suspend fun signOut() { auth.signOut() }
 }
 
@@ -56,12 +61,14 @@ class FirebaseUserRepository(private val db: FirebaseFirestore) : UserRepository
         return db.runTransaction { tx ->
             val existing = tx.get(usernameRef)
             if (existing.exists() && existing.getString("uid") != uid) throw UsernameUnavailable()
-            val old = tx.get(userRef).getString("username")
+            val userSnapshot = tx.get(userRef)
+            val old = userSnapshot.getString("username")
             if (old != null && old != normalized) throw IllegalStateException("This account already has a username.")
-            val profile = tx.get(userRef).toUserProfileOrNew(uid)
+            if (userSnapshot.exists()) return@runTransaction userSnapshot.toUserProfile()
+            val profile = userSnapshot.toUserProfileOrNew(uid)
             tx.set(usernameRef, mapOf("uid" to uid, "createdAt" to FieldValue.serverTimestamp()))
             tx.set(userRef, mapOf("username" to normalized, "isGuest" to (authIsGuest(uid)), "dawgRank" to profile.rank, "rp" to profile.rp, "xp" to profile.xp, "streak" to profile.streak, "battlesPlayed" to profile.battlesPlayed, "sessionsPlayed" to profile.sessionsPlayed, "soloPointsToday" to profile.soloPointsToday, "createdAt" to FieldValue.serverTimestamp()), com.google.firebase.firestore.SetOptions.merge())
-            profile.copy(username = normalized)
+            profile.copy(username = normalized, isGuest = authIsGuest(uid))
         }.await()
     }
     private fun authIsGuest(uid: String) = FirebaseAuth.getInstance().currentUser?.let { it.uid == uid && it.isAnonymous } ?: false
@@ -83,7 +90,7 @@ class FirebaseUserRepository(private val db: FirebaseFirestore) : UserRepository
 
 class FirebaseRoomRepository(private val db: FirebaseFirestore, private val auth: AuthRepository, private val users: UserRepository) : RoomRepository {
     override suspend fun createRoom(name: String, isPublic: Boolean): Room {
-        require(name.trim().isNotEmpty()) { "Enter a room name." }
+        require(name.trim().length in 1..100) { "Enter a room name of 1–100 characters." }
         val uid = auth.currentUserId ?: error("Please sign in again.")
         val profile = users.getProfile(uid) ?: error("Finish setting up your profile first.")
         val rooms = db.collection("rooms")
@@ -110,9 +117,12 @@ class FirebaseRoomRepository(private val db: FirebaseFirestore, private val auth
         db.runTransaction { tx ->
             val room = tx.get(ref)
             if (!room.exists()) throw IllegalStateException("No room found with that code.")
-            if (room.getString("status") != "waiting") throw IllegalStateException("This room is no longer open.")
             val playerRef = ref.collection("players").document(uid)
             val player = tx.get(playerRef)
+            if (room.getString("status") != "waiting") {
+                if (player.exists() && uid in (room.get("battleMemberIds") as? List<*>).orEmpty()) return@runTransaction
+                throw IllegalStateException("This room is no longer open.")
+            }
             val existingPlayers = (room.getLong("playerCount") ?: 1L).toInt()
             val capacity = (room.getLong("capacity") ?: 3L).toInt()
             if (!player.exists() && existingPlayers >= capacity) throw IllegalStateException("This room is full.")
@@ -128,7 +138,7 @@ class FirebaseRoomRepository(private val db: FirebaseFirestore, private val auth
         val doc = ref.get().await()
         if (!doc.exists()) return null
         val players = ref.collection("players").get().await().documents.map { RoomPlayer(it.id, it.getString("username") ?: "unknown", it.getString("rank") ?: "Bronze", it.getTimestamp("joinedAt")?.toDate()?.time ?: 0L) }
-        return Room(code, doc.getString("name") ?: "Room", doc.getString("hostId") ?: "", doc.getBoolean("isPublic") ?: false, (doc.getLong("capacity") ?: 3L).toInt(), doc.getString("status") ?: "waiting", players)
+        return doc.toRoom(players)
     }
     override suspend fun leaveRoom(code: String) {
         val uid = auth.currentUserId ?: return
@@ -139,7 +149,8 @@ class FirebaseRoomRepository(private val db: FirebaseFirestore, private val auth
             val room = tx.get(ref)
             if (!room.exists()) return@runTransaction
             val ownPlayer = playersRef.document(uid)
-            tx.get(ownPlayer)
+            if (!tx.get(ownPlayer).exists()) return@runTransaction
+            if (room.getString("status") != "waiting") throw IllegalStateException("Battle has started. Open study and forfeit through the session screen.")
             val count = (room.getLong("playerCount") ?: 1L).toInt()
             val hostLeaving = room.getString("hostId") == uid
             val newHost = if (hostLeaving) candidates.firstOrNull { candidate -> tx.get(playersRef.document(candidate)).exists() } else null
@@ -160,7 +171,7 @@ class FirebaseRoomRepository(private val db: FirebaseFirestore, private val auth
         fun publish() {
             val doc = roomData ?: return
             if (!doc.exists()) { trySend(null); return }
-            trySend(Room(code, doc.getString("name") ?: "Room", doc.getString("hostId") ?: "", doc.getBoolean("isPublic") ?: false, (doc.getLong("capacity") ?: 3L).toInt(), doc.getString("status") ?: "waiting", playerData.map { RoomPlayer(it.id, it.getString("username") ?: "unknown", it.getString("rank") ?: "Bronze", it.getTimestamp("joinedAt")?.toDate()?.time ?: 0L) }))
+            trySend(doc.toRoom(playerData.map { RoomPlayer(it.id, it.getString("username") ?: "unknown", it.getString("rank") ?: "Bronze", it.getTimestamp("joinedAt")?.toDate()?.time ?: 0L) }))
         }
         val roomListener = ref.addSnapshotListener { d, e -> if (e != null) close(e) else { roomData = d; publish() } }
         val playersListener = ref.collection("players").addSnapshotListener { s, e -> if (e != null) close(e) else { playerData = s?.documents.orEmpty(); publish() } }
@@ -180,15 +191,31 @@ class FirebaseFriendRepository(private val db: FirebaseFirestore, private val au
         val from = auth.currentUserId ?: error("Please sign in again.")
         val target = users.searchUsername(username) ?: error("No user found with that username.")
         require(target.uid != from) { "You can't add yourself." }
+        require(!target.isGuest) { "Guest accounts must upgrade before adding friends." }
+        val ownFriend = db.collection("users").document(from).collection("friends").document(target.uid)
+        if (ownFriend.get().await().exists()) return
         val ref = db.collection("friendRequests").document("${from}_${target.uid}")
-        ref.set(mapOf("fromUid" to from, "fromUsername" to (users.getProfile(from)?.username ?: ""), "toUid" to target.uid, "toUsername" to target.username, "status" to "pending", "createdAt" to FieldValue.serverTimestamp())).await()
+        val query = db.collection("friendRequests").whereEqualTo("fromUid", from).whereEqualTo("toUid", target.uid)
+        val previous = query.get().await().documents.firstOrNull()
+        if (previous?.getString("status") == "pending") return
+        // Old accepted/declined requests cannot authorize a new friendship. Delete then create.
+        if (previous != null) ref.delete().await()
+        try {
+            ref.set(mapOf("fromUid" to from, "fromUsername" to (users.getProfile(from)?.username ?: error("Profile unavailable.")), "toUid" to target.uid, "toUsername" to target.username, "status" to "pending", "createdAt" to FieldValue.serverTimestamp())).await()
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) {
+            if (query.get().await().documents.none { it.getString("status") == "pending" } && !ownFriend.get().await().exists()) throw e
+        }
     }
     override suspend fun respond(requestId: String, accept: Boolean) {
         val current = auth.currentUserId ?: error("Please sign in again.")
         val ref = db.collection("friendRequests").document(requestId)
         db.runTransaction { tx ->
             val request = tx.get(ref)
-            if (request.getString("toUid") != current || request.getString("status") != "pending") throw IllegalStateException("This request is no longer available.")
+            if (request.getString("toUid") != current) throw IllegalStateException("This request is no longer available.")
+            val desired = if (accept) "accepted" else "declined"
+            if (request.getString("status") == desired) return@runTransaction
+            if (request.getString("status") != "pending") throw IllegalStateException("This request was already handled.")
             if (accept) {
                 val from = request.getString("fromUid") ?: error("Request is invalid.")
                 tx.set(db.collection("users").document(current).collection("friends").document(from), mapOf("uid" to from))
@@ -199,8 +226,10 @@ class FirebaseFriendRepository(private val db: FirebaseFirestore, private val au
     }
     override suspend fun removeFriend(friendUid: String) {
         val current = auth.currentUserId ?: return
-        db.collection("users").document(current).collection("friends").document(friendUid).delete().await()
-        db.collection("users").document(friendUid).collection("friends").document(current).delete().await()
+        db.runBatch { batch ->
+            batch.delete(db.collection("users").document(current).collection("friends").document(friendUid))
+            batch.delete(db.collection("users").document(friendUid).collection("friends").document(current))
+        }.await()
     }
     override fun observeRequests(): Flow<List<FriendRequest>> = callbackFlow {
         val uid = auth.currentUserId ?: run { trySend(emptyList()); close(); return@callbackFlow }
@@ -212,18 +241,23 @@ class FirebaseFriendRepository(private val db: FirebaseFirestore, private val au
     override fun observeFriends(): Flow<List<UserProfile>> = callbackFlow {
         val uid = auth.currentUserId ?: run { trySend(emptyList()); close(); return@callbackFlow }
         var friendIds = emptyList<String>()
+        var generation = 0L
         val profileMap = mutableMapOf<String, UserProfile>()
         val registration = mutableListOf<com.google.firebase.firestore.ListenerRegistration>()
         val listListener = db.collection("users").document(uid).collection("friends").addSnapshotListener { s, e ->
             if (e != null) { close(e); return@addSnapshotListener }
             registration.forEach { it.remove() }; registration.clear(); profileMap.clear()
+            val currentGeneration = ++generation
             friendIds = s?.documents.orEmpty().map { it.id }
+            val pending = friendIds.toMutableSet()
             if (friendIds.isEmpty()) trySend(emptyList())
-            friendIds.forEach { friendId -> registration += db.collection("users").document(friendId).addSnapshotListener { d, error ->
+             friendIds.forEach { friendId -> registration += db.collection("users").document(friendId).addSnapshotListener { d, error ->
+                if (generation != currentGeneration) return@addSnapshotListener
                 if (error != null) close(error) else {
                     val profile = d?.takeIf { it.exists() }?.toUserProfile()
                     if (profile == null) profileMap.remove(friendId) else profileMap[friendId] = profile
-                    trySend(friendIds.mapNotNull { profileMap[it] })
+                    pending.remove(friendId)
+                    if (pending.isEmpty()) trySend(friendIds.mapNotNull { profileMap[it] })
                 }
             } }
         }

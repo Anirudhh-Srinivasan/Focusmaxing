@@ -4,20 +4,21 @@ import com.topdawg.focusmaxxing.BuildConfig
 
 /** Tune all solo scoring thresholds and rank boundaries here. */
 object SoloConstants {
+    val DEVELOPMENT_MODE = BuildConfig.DEBUG && (BuildConfig.DEVELOPMENT_MODE || BuildConfig.DEMO_MODE)
     const val MAX_UPLOAD_BYTES = 20 * 1024 * 1024
     const val MAX_PDF_PAGES = 300
     const val TXT_WORDS_PER_VIRTUAL_PAGE = 300
     const val MIN_SESSION_MINUTES = 25
     const val MAX_SESSION_MINUTES = 90
     // Debug-only fast mode. Release builds retain the production session/checkpoint/accounting values below.
-    val SESSION_LENGTHS_MINUTES = if (BuildConfig.DEBUG) listOf(2, 25, 45, 60, 90) else listOf(25, 45, 60, 90)
+    val SESSION_LENGTHS_MINUTES = if (DEVELOPMENT_MODE) listOf(2, 25, 45, 60, 90) else listOf(25, 45, 60, 90)
     const val COUNTDOWN_SECONDS = 3
     const val MIN_CHECKPOINT_INTERVAL_MINUTES = 10
     const val MAX_CHECKPOINT_INTERVAL_MINUTES = 15
     const val MIN_REMAINING_MINUTES_FOR_CHECKPOINT = 5
-    val CHECKPOINT_INTERVAL_MIN_SECONDS = if (BuildConfig.DEBUG) 30 else MIN_CHECKPOINT_INTERVAL_MINUTES * 60
-    val CHECKPOINT_INTERVAL_MAX_SECONDS = if (BuildConfig.DEBUG) 45 else MAX_CHECKPOINT_INTERVAL_MINUTES * 60
-    val MIN_REMAINING_SECONDS_FOR_CHECKPOINT = if (BuildConfig.DEBUG) 20 else MIN_REMAINING_MINUTES_FOR_CHECKPOINT * 60
+    val CHECKPOINT_INTERVAL_MIN_SECONDS = if (DEVELOPMENT_MODE) 30 else MIN_CHECKPOINT_INTERVAL_MINUTES * 60
+    val CHECKPOINT_INTERVAL_MAX_SECONDS = if (DEVELOPMENT_MODE) 45 else MAX_CHECKPOINT_INTERVAL_MINUTES * 60
+    val MIN_REMAINING_SECONDS_FOR_CHECKPOINT = if (DEVELOPMENT_MODE) 20 else MIN_REMAINING_MINUTES_FOR_CHECKPOINT * 60
     const val MAX_PAGES_PER_CHECKPOINT = 60
     const val MIN_RECALL_SENTENCES = 2
     const val MAX_RECALL_SENTENCES = 4
@@ -38,7 +39,7 @@ object SoloConstants {
     const val MIN_FOCUS_FACTOR = 0.5
     const val WORDS_PER_POINT = 50.0
     const val MIN_COUNTED_SESSION_MINUTES = 10
-    val MIN_COUNTED_SESSION_SECONDS = if (BuildConfig.DEBUG) 60 else MIN_COUNTED_SESSION_MINUTES * 60
+    val MIN_COUNTED_SESSION_SECONDS = if (DEVELOPMENT_MODE) 60 else MIN_COUNTED_SESSION_MINUTES * 60
     const val MAX_POINTS_PER_DAY = 600
     const val INTERRUPTION_BACKGROUND_SECONDS = 30
 

@@ -18,6 +18,16 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.unit.dp
+import androidx.compose.material3.Text
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -49,7 +59,7 @@ class MainActivity : ComponentActivity() {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         checkpointLaunch = intent.getBooleanExtra(EXTRA_OPEN_CHECKPOINT, false)
-        container = AppContainer(this)
+        container = (application as FocusmaxxingApplication).container
         setContent {
             FocusmaxxingTheme {
                 // Paint the app background behind the transparent system bars and keep all
@@ -57,6 +67,9 @@ class MainActivity : ComponentActivity() {
                 // Top and bottom insets are applied by the top bars and each screen itself.
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
+                        if (container.configurationError != null) {
+                            Text("BUILD CONFIGURATION\n\n${container.configurationError}", Modifier.padding(24.dp), color = MaterialTheme.colorScheme.error)
+                        } else {
                         val authViewModel: AuthViewModel = viewModel(factory = AuthViewModelFactory(container))
                         val authState by authViewModel.uiState.collectAsState()
                         when (authState.destination) {
@@ -64,17 +77,25 @@ class MainActivity : ComponentActivity() {
                             AuthDestination.SIGN_IN -> SignInScreen(authViewModel)
                             AuthDestination.USERNAME -> UsernameScreen(authViewModel)
                             AuthDestination.HOME -> {
-                                val navController = rememberNavController()
                                 val uid = authState.profile?.uid.orEmpty()
-                                val homeViewModel: HomeViewModel = viewModel(key = "home_$uid", factory = HomeViewModelFactory(container))
-                                val lobbyViewModel: LobbyViewModel = viewModel(key = "lobby_$uid", factory = LobbyViewModelFactory(container))
-                                val friendsViewModel: FriendsViewModel = viewModel(key = "friends_$uid", factory = FriendsViewModelFactory(container))
-                                val solo: SoloViewModel = viewModel(key = "solo_$uid", factory = SoloViewModelFactory(container))
+                                key(uid) {
+                                val owner = remember { object : ViewModelStoreOwner { override val viewModelStore = ViewModelStore() } }
+                                DisposableEffect(owner) { onDispose { soloViewModel = null; owner.viewModelStore.clear() } }
+                                val navController = rememberNavController()
+                                val homeViewModel: HomeViewModel = viewModel(viewModelStoreOwner = owner, key = "home_$uid", factory = HomeViewModelFactory(container))
+                                val lobbyViewModel: LobbyViewModel = viewModel(viewModelStoreOwner = owner, key = "lobby_$uid", factory = LobbyViewModelFactory(container))
+                                val friendsViewModel: FriendsViewModel = viewModel(viewModelStoreOwner = owner, key = "friends_$uid", factory = FriendsViewModelFactory(container))
+                                val solo: SoloViewModel = viewModel(viewModelStoreOwner = owner, key = "solo_$uid", factory = SoloViewModelFactory(container))
                                 soloViewModel = solo
+                                Column(Modifier.fillMaxSize().then(if (container.demoMode) Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)) else Modifier)) {
+                                if (container.demoMode) Text("DEMO · local data / simulated recall / no ranked RP", Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.tertiary)
                                 NavGraph(navController, homeViewModel, lobbyViewModel, friendsViewModel, authViewModel, solo, container.auth.isGuest, checkpointLaunch) {
                                     checkpointLaunch = false
                                 }
+                                }
+                                }
                             }
+                        }
                         }
                     }
                 }
@@ -86,6 +107,18 @@ class MainActivity : ComponentActivity() {
         SoloCheckpointAlarm.setAppForeground(false)
         soloViewModel?.onAppBackgrounded()
         super.onStop()
+    }
+
+    override fun onPause() {
+        SoloCheckpointAlarm.setAppForeground(false)
+        soloViewModel?.onAppBackgrounded()
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        SoloCheckpointAlarm.setAppForeground(true)
+        soloViewModel?.onAppForegrounded()
     }
 
     override fun onStart() {

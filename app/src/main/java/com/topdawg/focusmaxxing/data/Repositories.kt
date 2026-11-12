@@ -3,6 +3,10 @@ package com.topdawg.focusmaxxing.data
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import com.topdawg.focusmaxxing.solo.SoloSessionRecord
+import com.topdawg.focusmaxxing.solo.ActiveSoloSession
+import com.topdawg.focusmaxxing.solo.CheckpointSubmission
+import com.topdawg.focusmaxxing.solo.SessionClock
+import com.topdawg.focusmaxxing.solo.SoloSegmentRecord
 
 interface AuthRepository {
     val currentUserId: String?
@@ -14,6 +18,7 @@ interface AuthRepository {
     suspend fun signInGuest(): String
     suspend fun linkEmail(email: String, password: String)
     suspend fun linkGoogle(idToken: String)
+    suspend fun refreshIdToken() { }
     suspend fun signOut()
 }
 
@@ -43,6 +48,12 @@ interface FriendRepository {
 }
 
 interface SoloRepository {
+    suspend fun abandonUnfinishedServerSession(uid: String): SoloSessionRecord? = null
+    // Defaults keep local/demo repositories usable. Firebase overrides every lifecycle call.
+    suspend fun startSession(uid: String, session: ActiveSoloSession): SessionClock = SessionClock(session.sessionId, session.startedAtMs)
+    suspend fun pauseSession(uid: String, sessionId: String): SessionClock = SessionClock(sessionId)
+    suspend fun resumeSession(uid: String, sessionId: String): SessionClock = SessionClock(sessionId)
+    suspend fun scoreCheckpoint(uid: String, session: ActiveSoloSession, submission: CheckpointSubmission): SoloSegmentRecord? = null
     suspend fun finishSession(uid: String, session: SoloSessionRecord): SoloSessionRecord
     fun observeRecentSessions(uid: String): Flow<List<SoloSessionRecord>>
 }
