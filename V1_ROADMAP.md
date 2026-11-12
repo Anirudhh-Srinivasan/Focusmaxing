@@ -73,6 +73,11 @@ our changes.
 - Dependency review replaced vulnerable Firebase CLI 14.22.0 with 15.36.0 and a tested
   grpc patch override: 0 high/critical npm findings; 14 moderate dev-tool findings remain.
 - Added SHA-pinned Actions quality gates/manual signed packaging and portable docs.
+- Repeated the committed candidate's checks in a clean detached worktree without
+  local.properties/Firebase config/the owner's UI diff: 134 Python tests, 39 Android
+  tests and APK/lint/demo builds, 146 emulator rules tests, clean npm install/audit
+  gate, workflow lint and repository checks passed. The original three-file UI
+  diff remains exactly preserved for separate owner review/commit.
 
 ## Prioritized remaining work
 

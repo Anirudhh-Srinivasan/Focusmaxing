@@ -25,6 +25,13 @@ PixelComponents, and the owner's horizontal-scroll/reader-weight changes in
 SoloStudyScreen. The shared SoloStudyScreen contains additional beta changes that
 are staged separately. Do not discard the remaining owner diff after review.
 
+The committed candidate was also verified in a separate clean detached worktree
+at `c7aba33`, with **no local.properties, Firebase file or owner UI diff**: all 134
+Python tests, 39 Android tests, debug APK/lint, demo tests/APK, 146 emulator rules
+tests, clean npm install/audit gate, workflow lint and repository checks passed.
+This rules out dependence on the owner's uncommitted files for compilation/tests.
+Review and commit the preserved layout fixes separately before device acceptance.
+
 ## Actual verification
 
 | Check | Result / boundary |
