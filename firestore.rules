@@ -3,109 +3,200 @@ service cloud.firestore {
   match /databases/{database}/documents {
     function signedIn() { return request.auth != null; }
     function owns(uid) { return signedIn() && request.auth.uid == uid; }
+    function tokenIsGuest() { return request.auth.token.firebase.sign_in_provider == 'anonymous'; }
     function userPath(uid) { return /databases/$(database)/documents/users/$(uid); }
+    function usernamePath(name) { return /databases/$(database)/documents/usernames/$(name); }
     function roomPath(code) { return /databases/$(database)/documents/rooms/$(code); }
     function playerPath(code, uid) { return /databases/$(database)/documents/rooms/$(code)/players/$(uid); }
+    function friendPath(uid, other) { return /databases/$(database)/documents/users/$(uid)/friends/$(other); }
+    function requestPath(from, to) { return /databases/$(database)/documents/friendRequests/$(from + '_' + to); }
     function isPlayer(code) { return signedIn() && exists(playerPath(code, request.auth.uid)); }
+    function nonGuest(uid) { return get(userPath(uid)).data.isGuest == false; }
+    function validUsername(name) { return name is string && name.matches('^[a-z0-9_]{3,20}$'); }
+
+    function initialProfile(d) {
+      return d.keys().hasAll(['username', 'isGuest', 'dawgRank', 'rp', 'xp', 'streak',
+          'battlesPlayed', 'sessionsPlayed', 'soloPointsToday', 'createdAt'])
+        && d.keys().hasOnly(['username', 'isGuest', 'dawgRank', 'rp', 'xp', 'streak',
+          'battlesPlayed', 'sessionsPlayed', 'soloPointsToday', 'createdAt'])
+        && validUsername(d.username)
+        && d.isGuest is bool && d.isGuest == tokenIsGuest()
+        && d.dawgRank == 'Bronze'
+        && d.rp is int && d.rp == 0 && d.xp is int && d.xp == 0
+        && d.streak is int && d.streak == 0
+        && d.battlesPlayed is int && d.battlesPlayed == 0
+        && d.sessionsPlayed is int && d.sessionsPlayed == 0
+        && d.soloPointsToday is int && d.soloPointsToday == 0
+        && d.createdAt == request.time;
+    }
+
+    // Only the exact Android waiting-room shape is client writable. Battle fields
+    // and all status transitions are exclusively written by the Admin backend.
+    function waitingRoom(d, code) {
+      return d.keys().hasAll(['code', 'name', 'hostId', 'isPublic', 'capacity', 'playerCount', 'status', 'createdAt'])
+        && d.keys().hasOnly(['code', 'name', 'hostId', 'isPublic', 'capacity', 'playerCount', 'status', 'createdAt'])
+        && code.matches('^[A-Z0-9]{6}$') && d.code == code
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 100
+        && d.name.matches('.*[^\\s].*')
+        && d.hostId is string && d.hostId.size() > 0
+        && d.isPublic is bool && d.capacity is int && d.capacity == 3
+        && d.playerCount is int && d.playerCount >= 1 && d.playerCount <= 3
+        && d.status == 'waiting' && d.createdAt is timestamp;
+    }
+    function validPlayer(d, uid) {
+      let profile = get(userPath(uid)).data;
+      return d.keys().hasAll(['uid', 'username', 'rank', 'joinedAt'])
+        && d.keys().hasOnly(['uid', 'username', 'rank', 'joinedAt'])
+        && d.uid == uid && d.username == profile.username && d.rank == profile.dawgRank
+        && d.joinedAt == request.time;
+    }
+    function creatingRoom(code, uid) {
+      let after = getAfter(roomPath(code)).data;
+      return !exists(roomPath(code)) && waitingRoom(after, code)
+        && after.hostId == uid && after.playerCount == 1 && after.createdAt == request.time
+        && !exists(playerPath(code, uid)) && existsAfter(playerPath(code, uid));
+    }
+    function joiningRoom(code, uid) {
+      let before = get(roomPath(code)).data;
+      let after = getAfter(roomPath(code)).data;
+      return waitingRoom(before, code) && waitingRoom(after, code)
+        && before.playerCount < 3 && after.playerCount == before.playerCount + 1
+        && after.diff(before).affectedKeys().hasOnly(['playerCount'])
+        && !exists(playerPath(code, uid)) && existsAfter(playerPath(code, uid));
+    }
+    function leavingRoom(code, uid) {
+      let before = get(roomPath(code)).data;
+      let after = getAfter(roomPath(code)).data;
+      return waitingRoom(before, code) && waitingRoom(after, code)
+        && before.playerCount > 1 && after.playerCount == before.playerCount - 1
+        && exists(playerPath(code, uid)) && !existsAfter(playerPath(code, uid))
+        && ((before.hostId != uid && after.diff(before).affectedKeys().hasOnly(['playerCount']))
+          || (before.hostId == uid && after.hostId != uid
+            && after.diff(before).affectedKeys().hasOnly(['hostId', 'playerCount'])
+            && exists(playerPath(code, after.hostId)) && existsAfter(playerPath(code, after.hostId))));
+    }
+    function closingRoom(code, uid) {
+      let before = get(roomPath(code)).data;
+      return waitingRoom(before, code) && before.hostId == uid && before.playerCount == 1
+        && exists(playerPath(code, uid)) && !existsAfter(playerPath(code, uid))
+        && !existsAfter(roomPath(code));
+    }
+
+    // An edge is authorized by a pending -> accepted transition in THIS batch,
+    // never by a previously accepted request (which may outlive unfriend).
+    function acceptingNow(from, to) {
+      let before = get(requestPath(from, to)).data;
+      let after = getAfter(requestPath(from, to)).data;
+      return owns(to) && before.fromUid == from && before.toUid == to
+        && before.status == 'pending' && after.status == 'accepted'
+        && after.diff(before).affectedKeys().hasOnly(['status']);
+    }
+    function noFriendship(a, b) {
+      return !exists(friendPath(a, b)) && !exists(friendPath(b, a));
+    }
+    function validFriendRequest(d, id) {
+      return d.keys().hasAll(['fromUid', 'fromUsername', 'toUid', 'toUsername', 'status', 'createdAt'])
+        && d.keys().hasOnly(['fromUid', 'fromUsername', 'toUid', 'toUsername', 'status', 'createdAt'])
+        && d.fromUid is string && d.toUid is string && d.fromUid.size() > 0 && d.toUid.size() > 0
+        && d.fromUid != d.toUid && id == d.fromUid + '_' + d.toUid
+        && nonGuest(d.fromUid) && nonGuest(d.toUid)
+        && d.fromUsername == get(userPath(d.fromUid)).data.username
+        && d.toUsername == get(userPath(d.toUid)).data.username
+        && d.createdAt is timestamp && d.status in ['pending', 'accepted', 'declined'];
+    }
 
     match /users/{uid} {
       allow read: if signedIn();
-      allow create: if owns(uid)
-        && request.resource.data.keys().hasAll(['username', 'isGuest', 'dawgRank', 'rp', 'xp', 'streak', 'battlesPlayed'])
-        && request.resource.data.username is string
-        && request.resource.data.username.matches('^[a-z0-9_]{3,20}$')
-        && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.username)).data.uid == uid;
+      allow create: if owns(uid) && initialProfile(request.resource.data)
+        && !exists(usernamePath(request.resource.data.username))
+        && getAfter(usernamePath(request.resource.data.username)).data.uid == uid;
+      // Linking refreshes the ID token before this one-field update. Progression,
+      // rank, timestamps and all future privileged fields stay server-owned.
       allow update: if owns(uid)
-        && request.resource.data.username == resource.data.username
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isGuest', 'dawgRank', 'rp', 'xp', 'streak', 'battlesPlayed', 'sessionsPlayed', 'lastCountedSessionDate', 'soloPointsDate', 'soloPointsToday', 'createdAt']);
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isGuest'])
+        && request.resource.data.isGuest is bool
+        && request.resource.data.isGuest == tokenIsGuest();
       allow delete: if false;
 
       match /friends/{friendUid} {
         allow read: if owns(uid);
-        allow create: if signedIn() && (request.auth.uid == uid || request.auth.uid == friendUid)
-          && request.resource.data.uid == friendUid
-          && (getAfter(/databases/$(database)/documents/friendRequests/$(uid + '_' + friendUid)).data.status == 'accepted'
-            || getAfter(/databases/$(database)/documents/friendRequests/$(friendUid + '_' + uid)).data.status == 'accepted');
-        allow delete: if signedIn() && (request.auth.uid == uid || request.auth.uid == friendUid);
+        allow create: if signedIn() && !tokenIsGuest() && uid != friendUid
+          && nonGuest(uid) && nonGuest(friendUid) && noFriendship(uid, friendUid)
+          && request.resource.data.keys().hasAll(['uid'])
+          && request.resource.data.keys().hasOnly(['uid']) && request.resource.data.uid == friendUid
+          && getAfter(friendPath(friendUid, uid)).data.uid == uid
+          && (acceptingNow(uid, friendUid) || acceptingNow(friendUid, uid));
+        // Both edges must disappear in the same batch, even when the request was
+        // already deleted. Either participant can remove the friendship.
+        allow delete: if signedIn() && (request.auth.uid == uid || request.auth.uid == friendUid)
+          && !existsAfter(friendPath(friendUid, uid));
         allow update: if false;
       }
-
       match /sessions/{sessionId} {
-        allow read, write: if owns(uid);
+        allow read: if owns(uid);
+        allow write: if false;
       }
     }
 
     match /usernames/{username} {
       allow get: if signedIn();
       allow list: if false;
-      allow create: if signedIn()
-        && username.matches('^[a-z0-9_]{3,20}$')
-        && request.resource.data.uid == request.auth.uid
+      allow create: if signedIn() && validUsername(username)
+        && request.resource.data.keys().hasAll(['uid', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['uid', 'createdAt'])
+        && request.resource.data.uid == request.auth.uid && request.resource.data.createdAt == request.time
+        && !exists(userPath(request.auth.uid))
         && getAfter(userPath(request.auth.uid)).data.username == username;
       allow update, delete: if false;
     }
 
     match /rooms/{code} {
+      // Code lookup supports private invite codes; collection discovery is public.
       allow get: if signedIn();
-      allow list: if signedIn() && (resource.data.isPublic == true || isPlayer(code));
-      allow create: if signedIn()
-        && code.matches('^[A-Z0-9]{6}$')
-        && request.resource.data.code == code
-        && request.resource.data.hostId == request.auth.uid
-        && request.resource.data.status == 'waiting'
-        && request.resource.data.capacity == 3
-        && request.resource.data.playerCount == 1
-        && getAfter(playerPath(code, request.auth.uid)).data.uid == request.auth.uid;
-      allow update: if signedIn() && resource.data.status == 'waiting' && (
-        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['playerCount'])
-          && request.resource.data.playerCount == resource.data.playerCount + 1
-          && !exists(playerPath(code, request.auth.uid))
-          && getAfter(playerPath(code, request.auth.uid)).data.uid == request.auth.uid)
-        || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['playerCount'])
-          && request.resource.data.playerCount == resource.data.playerCount - 1
-          && exists(playerPath(code, request.auth.uid))
-          && !existsAfter(playerPath(code, request.auth.uid)))
-        || (resource.data.hostId == request.auth.uid
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['hostId', 'playerCount'])
-          && request.resource.data.playerCount == resource.data.playerCount - 1
-          && exists(playerPath(code, request.auth.uid))
-          && !existsAfter(playerPath(code, request.auth.uid))
-          && existsAfter(playerPath(code, request.resource.data.hostId)))
-      );
-      allow delete: if signedIn() && resource.data.hostId == request.auth.uid
-        && exists(playerPath(code, request.auth.uid))
-        && !existsAfter(playerPath(code, request.auth.uid));
+      allow list: if signedIn() && resource.data.isPublic == true;
+      allow create: if signedIn() && creatingRoom(code, request.auth.uid);
+      allow update: if signedIn() && (joiningRoom(code, request.auth.uid) || leavingRoom(code, request.auth.uid));
+      allow delete: if signedIn() && closingRoom(code, request.auth.uid);
 
       match /players/{playerUid} {
-        allow get: if signedIn() && (owns(playerUid) || get(roomPath(code)).data.isPublic == true || isPlayer(code));
-        allow list: if signedIn() && (get(roomPath(code)).data.isPublic == true || isPlayer(code));
-        allow create: if owns(playerUid)
-          && getAfter(roomPath(code)).data.status == 'waiting'
-          && request.resource.data.uid == playerUid
-          && request.resource.data.keys().hasAll(['uid', 'username', 'rank', 'joinedAt']);
-        allow update: if owns(playerUid)
-          && request.resource.data.uid == playerUid
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['username', 'rank']);
-        allow delete: if owns(playerUid);
+        // Android probes its own (possibly missing) membership inside join's
+        // read-then-write transaction. This does not expose the private roster.
+        allow get: if signedIn() && exists(roomPath(code))
+          && (owns(playerUid) || get(roomPath(code)).data.isPublic == true || isPlayer(code));
+        allow list: if signedIn() && exists(roomPath(code))
+          && (get(roomPath(code)).data.isPublic == true || isPlayer(code));
+        allow create: if owns(playerUid) && validPlayer(request.resource.data, playerUid)
+          && (creatingRoom(code, playerUid) || joiningRoom(code, playerUid));
+        allow update: if false;
+        // Mid-battle leave/forfeit must go through the authoritative backend;
+        // frozen membership is never modified by a client.
+        allow delete: if owns(playerUid)
+          && ((!existsAfter(roomPath(code)) && closingRoom(code, playerUid))
+            || (existsAfter(roomPath(code)) && leavingRoom(code, playerUid)));
       }
     }
 
     match /friendRequests/{requestId} {
       allow read: if signedIn() && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
-      allow create: if signedIn()
+      allow create: if signedIn() && !tokenIsGuest()
+        && validFriendRequest(request.resource.data, requestId)
         && request.resource.data.fromUid == request.auth.uid
-        && request.resource.data.toUid is string
-        && request.resource.data.toUid != request.auth.uid
-        && get(userPath(request.auth.uid)).data.isGuest == false
-        && get(userPath(request.resource.data.toUid)).data.isGuest == false
-        && request.resource.data.status == 'pending';
-      allow update: if signedIn()
-        && resource.data.toUid == request.auth.uid
+        && request.resource.data.status == 'pending' && request.resource.data.createdAt == request.time
+        && noFriendship(request.auth.uid, request.resource.data.toUid);
+      allow update: if signedIn() && !tokenIsGuest() && resource.data.toUid == request.auth.uid
+        && validFriendRequest(request.resource.data, requestId)
         && resource.data.status == 'pending'
-        && request.resource.data.fromUid == resource.data.fromUid
-        && request.resource.data.toUid == resource.data.toUid
-        && request.resource.data.status in ['accepted', 'declined'];
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && (request.resource.data.status == 'declined'
+          || (request.resource.data.status == 'accepted'
+            && noFriendship(resource.data.fromUid, resource.data.toUid)
+            && getAfter(friendPath(resource.data.fromUid, resource.data.toUid)).data.uid == resource.data.toUid
+            && getAfter(friendPath(resource.data.toUid, resource.data.fromUid)).data.uid == resource.data.fromUid));
       allow delete: if signedIn() && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
     }
+
+    // Materials, active sessions, checkpoints, settlements and any new backend
+    // collections/subcollections have no client access unless explicitly above.
+    match /{document=**} { allow read, write: if false; }
   }
 }

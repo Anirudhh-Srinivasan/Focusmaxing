@@ -1,0 +1,23 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "rooms",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "status", "order": "ASCENDING" },
+        { "fieldPath": "battleDeadlineAtMs", "order": "ASCENDING" }
+      ]
+    }
+  ],
+  "fieldOverrides": [
+    { "collectionGroup": "backendSessions", "fieldPath": "*", "indexes": [] },
+    { "collectionGroup": "backendUsers", "fieldPath": "*", "indexes": [] },
+    { "collectionGroup": "backendMaterials", "fieldPath": "*", "indexes": [] },
+    { "collectionGroup": "backendRateLimits", "fieldPath": "*", "indexes": [] },
+    { "collectionGroup": "sessions", "fieldPath": "segments", "indexes": [] },
+    { "collectionGroup": "rooms", "fieldPath": "battleResults", "indexes": [] },
+    { "collectionGroup": "rooms", "fieldPath": "battleSessions", "indexes": [] },
+    { "collectionGroup": "rooms", "fieldPath": "battleIntent", "indexes": [] },
+    { "collectionGroup": "rooms", "fieldPath": "battleRpDeltas", "indexes": [] }
+  ]
+}

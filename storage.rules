@@ -1,0 +1,8 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Android uploads/downloads through authenticated backend endpoints, not the
+    // Storage SDK. Admin/IAM access is authoritative; no client sharing paths.
+    match /{object=**} { allow read, write: if false; }
+  }
+}
