@@ -1,320 +1,390 @@
 from __future__ import annotations
 
+import asyncio
+import ipaddress
 import json
-import os
+import logging
 import re
 import threading
 import time
 import uuid
-from collections import defaultdict, deque
-from dataclasses import dataclass
-from io import BytesIO
-from typing import Callable
+from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
-from dotenv import load_dotenv
-from groq import Groq
-from pydantic import BaseModel, ConfigDict, Field, field_validator
-from pypdf import PdfReader
+import firebase_admin
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from firebase_admin import auth, credentials, firestore, storage
+from google.api_core.exceptions import GoogleAPICallError
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
 
-load_dotenv()
-
-from constants import (
-    DEFAULT_GROQ_MODEL,
-    MAX_CONTEXT_WORDS,
-    MAX_FEEDBACK_SENTENCES,
-    MAX_MISSED_POINTS,
-    MAX_PDF_PAGES,
-    MAX_RANGE_PAGES,
-    MAX_UPLOAD_BYTES,
-    MATERIAL_TTL_SECONDS,
-    RATE_LIMIT_REQUESTS,
-    RATE_LIMIT_WINDOW_SECONDS,
-    SAMPLED_EXCERPT_COUNT,
-    SUMMARY_MAX_WORDS,
-    SUMMARY_MIN_WORDS,
-    TXT_WORDS_PER_PAGE,
+from authentication import authenticate
+from config import Settings
+from constants import MAX_UPLOAD_BYTES, RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW_SECONDS
+from grading import GroqGrader
+from materials import extract_material
+from models import (
+    FinishRequest,
+    MemberSessionRequest,
+    RoomStartRequest,
+    ScoreRequest,
+    StartRequest,
+    count_words,
 )
+from persistence import FirebaseBlobs, FirestoreStore, MemoryBlobs, MemoryStore
+from service import StudyService
 
-app = FastAPI(title="Focusmaxxing Recall API", docs_url=None, redoc_url=None, openapi_url=None)
-WORD_RE = re.compile(r"\b[\w'-]+\b", re.UNICODE)
-
-
-@dataclass(frozen=True)
-class Material:
-    owner_uid: str
-    topic: str
-    pages: list[str]
-    page_word_counts: list[int]
-    created_at: float
+logger = logging.getLogger("focusmaxxing")
+logger.setLevel(logging.INFO)
+if not logger.handlers:
+    logger.addHandler(logging.StreamHandler())
 
 
-materials: dict[str, Material] = {}
-_material_lock = threading.Lock()
-_rate_lock = threading.Lock()
-_rate_events: dict[str, deque[float]] = defaultdict(deque)
-_groq_client: Groq | None = None
-_firebase_app = None
-_firebase_lock = threading.Lock()
+class RateLimiter:
+    """Distributed, per-UID fixed window; bounds cardinality without local unbounded buckets."""
+
+    def __init__(self, store, clock):
+        self.store, self.clock = store, clock
+
+    def check(self, uid):
+        now = self.clock()
+        window = now // (RATE_LIMIT_WINDOW_SECONDS * 1000)
+
+        def execute(tx):
+            path = f"backendRateLimits/{uid}"
+            state = tx.get(path) or {}
+            count = state.get("count", 0) if state.get("window") == window else 0
+            if count >= RATE_LIMIT_REQUESTS:
+                raise HTTPException(
+                    429, "Rate limit reached. Retry after a minute.", headers={"Retry-After": "60"}
+                )
+            tx.put(path, {"window": window, "count": count + 1})
+
+        self.store.run(execute)
 
 
-class MaterialResponse(BaseModel):
-    materialId: str
-    pageCount: int = Field(ge=1)
-    pageWordCounts: list[int]
+class BoundaryMiddleware:
+    """Authenticate and bound raw streamed bodies *before* JSON/multipart parsing."""
 
+    def __init__(self, app, owner):
+        self.app, self.owner = app, owner
+        self.upload_slots = threading.BoundedSemaphore(4)
 
-class ScoreRequest(BaseModel):
-    materialId: str = Field(min_length=1, max_length=100)
-    fromPage: int = Field(ge=1)
-    toPage: int = Field(ge=1)
-    summary: str = Field(min_length=1, max_length=5_000)
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        request_id = str(uuid.uuid4())
+        started = time.monotonic()
+        status = 500
+        slot = False
+        request = Request(scope)
 
+        async def send_logged(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+                message["headers"].extend(
+                    [
+                        (b"x-request-id", request_id.encode()),
+                        (b"x-content-type-options", b"nosniff"),
+                        (b"cache-control", b"no-store"),
+                    ]
+                )
+            await send(message)
 
-class GradeResponse(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    recallScore: int = Field(ge=0, le=100)
-    feedback: str = Field(min_length=1, max_length=600)
-    keyPointsMissed: list[str] = Field(default_factory=list, max_length=MAX_MISSED_POINTS)
-    pagesReflected: list[int] = Field(default_factory=list)
-
-    @field_validator("feedback")
-    @classmethod
-    def feedback_at_most_two_sentences(cls, value: str) -> str:
-        sentences = [part for part in re.split(r"(?<=[.!?])\s+", value.strip()) if part]
-        if len(sentences) > MAX_FEEDBACK_SENTENCES:
-            raise ValueError("feedback must contain at most two sentences")
-        return value.strip()
-
-    @field_validator("keyPointsMissed")
-    @classmethod
-    def trim_missed_points(cls, value: list[str]) -> list[str]:
-        return [point.strip()[:300] for point in value if point.strip()]
-
-
-def count_words(text: str) -> int:
-    return len(WORD_RE.findall(text))
-
-
-def split_txt_pages(text: str, words_per_page: int = TXT_WORDS_PER_PAGE) -> list[str]:
-    words = text.split()
-    if not words:
-        raise ValueError("The text file is empty.")
-    return [" ".join(words[index:index + words_per_page]) for index in range(0, len(words), words_per_page)]
-
-
-def extract_material(filename: str, content_type: str | None, data: bytes) -> list[str]:
-    suffix = (filename.rsplit(".", 1)[-1] if "." in filename else "").lower()
-    if suffix == "txt" and content_type in (None, "", "text/plain", "application/octet-stream"):
         try:
-            text = data.decode("utf-8-sig")
-        except UnicodeDecodeError as exc:
-            raise ValueError("Text files must use UTF-8 encoding.") from exc
-        return split_txt_pages(text)
-    if suffix == "pdf" and content_type in (None, "", "application/pdf", "application/octet-stream"):
-        try:
-            reader = PdfReader(BytesIO(data), strict=False)
-            if reader.is_encrypted:
-                raise ValueError("Password-protected PDFs are not supported.")
-            if len(reader.pages) > MAX_PDF_PAGES:
-                raise ValueError(f"PDFs may contain at most {MAX_PDF_PAGES} pages.")
-            pages = [(page.extract_text() or "").strip() for page in reader.pages]
-        except ValueError:
-            raise
+            if request.url.path not in {"/health", "/ready"}:
+                if len(request.headers.getlist("authorization")) > 1:
+                    raise HTTPException(401, "Supply exactly one Authorization header.")
+                if self.owner.state.settings.dev_auth:
+                    peer = request.client.host if request.client else ""
+                    test_peer = self.owner.state.settings.environment == "test" and peer == "testclient"
+                    try:
+                        local_peer = ipaddress.ip_address(peer).is_loopback
+                    except ValueError:
+                        local_peer = False
+                    if not (test_peer or local_peer):
+                        raise HTTPException(403, "Development authentication is loopback-only.")
+                uid = await run_in_threadpool(
+                    authenticate, request.headers, self.owner.state.settings, self.owner.state.verifier
+                )
+                scope.setdefault("state", {})["uid"] = uid
+                await run_in_threadpool(self.owner.state.limiter.check, uid)
+            limit = MAX_UPLOAD_BYTES + 64 * 1024 if request.url.path == "/materials" else 16 * 1024
+            length = request.headers.get("content-length")
+            if length is not None:
+                if not length.isdecimal():
+                    raise HTTPException(400, "Invalid Content-Length.")
+                if len(length) > 10 or int(length) > limit:
+                    raise HTTPException(413, "Request body exceeds the size limit.")
+            if request.url.path == "/materials":
+                slot = self.upload_slots.acquire(blocking=False)
+                if not slot:
+                    raise HTTPException(503, "Upload capacity reached.", headers={"Retry-After": "5"})
+            buffer = bytearray()
+            deadline = time.monotonic() + 30
+            while True:
+                message = await asyncio.wait_for(receive(), timeout=max(0.001, deadline - time.monotonic()))
+                if message["type"] == "http.disconnect":
+                    return
+                chunk = message.get("body", b"")
+                if len(buffer) + len(chunk) > limit:
+                    raise HTTPException(413, "Request body exceeds the size limit.")
+                buffer.extend(chunk)
+                if not message.get("more_body", False):
+                    break
+            body = bytes(buffer)
+            if body and re.fullmatch(
+                r"/sessions/[^/]+/(?:pause|resume)|/rooms/[^/]+/settle", request.url.path
+            ):
+                raise HTTPException(422, "This endpoint takes no request body.")
+            delivered = False
+
+            async def bounded_receive():
+                nonlocal delivered
+                if not delivered:
+                    delivered = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return await receive()
+
+            await self.app(scope, bounded_receive, send_logged)
+        except HTTPException as exc:
+            await JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)(
+                scope, receive, send_logged
+            )
+        except TimeoutError:
+            await JSONResponse({"detail": "Request body timed out."}, status_code=408)(
+                scope, receive, send_logged
+            )
         except Exception as exc:
-            raise ValueError("This PDF could not be read. Try a text-based PDF.") from exc
-        if not pages or sum(count_words(page) for page in pages) == 0:
-            raise ValueError("This PDF has no extractable text. Scanned PDFs and image-only pages are not supported.")
-        return pages
-    raise ValueError("Choose one PDF or plain-text (.txt) file.")
+            # Never log tokens, material text, summaries, credentials or exception messages.
+            logger.error(
+                json.dumps(
+                    {"event": "request_failure", "requestId": request_id, "errorType": type(exc).__name__}
+                )
+            )
+            await JSONResponse(
+                {"detail": {"code": "service_unavailable", "message": "Service unavailable. Retry shortly."}},
+                status_code=503,
+            )(scope, receive, send_logged)
+        finally:
+            if slot:
+                self.upload_slots.release()
+            # Routes, not raw paths/UUIDs or query strings, keep logs private and bounded.
+            route = scope.get("route")
+            logger.info(
+                json.dumps(
+                    {
+                        "event": "request",
+                        "requestId": request_id,
+                        "route": getattr(route, "path", "unmatched"),
+                        "method": scope["method"],
+                        "status": status,
+                        "elapsedMs": round((time.monotonic() - started) * 1000),
+                    }
+                )
+            )
 
 
-def sample_range_text(pages: list[str], max_words: int = MAX_CONTEXT_WORDS) -> str:
-    """Use only the selected pages; for long ranges include evenly spaced excerpts."""
-    source = "\n\n".join(pages)
-    tokens = list(WORD_RE.finditer(source))
-    if len(tokens) <= max_words:
-        return source
-    excerpt_count = min(SAMPLED_EXCERPT_COUNT, max_words)
-    excerpt_words = max(1, max_words // excerpt_count)
-    last_start = max(0, len(tokens) - excerpt_words)
-    if excerpt_count == 1:
-        starts = [last_start // 2]
-    else:
-        starts = [round(index * last_start / (excerpt_count - 1)) for index in range(excerpt_count)]
-    chunks = [source[tokens[start].start():tokens[start + excerpt_words - 1].end()] for start in starts]
-    return "\n\n[… ]\n\n".join(chunks)
+def current_user(request: Request):
+    return request.state.uid
 
 
-def purge_expired_materials(now: float | None = None) -> None:
-    current = time.time() if now is None else now
-    with _material_lock:
-        expired = [key for key, value in materials.items() if current - value.created_at >= MATERIAL_TTL_SECONDS]
-        for key in expired:
-            materials.pop(key, None)
+def service(request: Request):
+    return request.app.state.service
 
 
-def _verify_firebase_token(authorization: str | None) -> str:
-    token = authorization.removeprefix("Bearer ").strip() if authorization else ""
-    if not token:
-        raise HTTPException(status_code=401, detail="A Firebase ID token is required.")
+def valid_code(code):
+    if not re.fullmatch(r"[A-Z0-9]{6}", code):
+        raise HTTPException(422, "Room code must contain six uppercase letters or digits.")
+    return code
+
+
+def valid_session_id(session_id):
     try:
-        import firebase_admin
-        from firebase_admin import auth, credentials
-
-        global _firebase_app
-        with _firebase_lock:
-            if _firebase_app is None:
-                service_account_json = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
-                project_id = os.getenv("FIREBASE_PROJECT_ID")
-                if service_account_json:
-                    service_account = json.loads(service_account_json)
-                    credential = credentials.Certificate(service_account)
-                    options = {"projectId": project_id} if project_id else None
-                    _firebase_app = firebase_admin.initialize_app(credential, options)
-                else:
-                    options = {"projectId": project_id} if project_id else None
-                    _firebase_app = firebase_admin.initialize_app(options=options)
-        decoded = auth.verify_id_token(token, app=_firebase_app)
-        return str(decoded["uid"])
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=401, detail="The Firebase ID token is invalid or Firebase Admin is not configured.") from exc
-
-
-def authenticated_user(
-    authorization: str | None = Header(default=None),
-    x_dev_user: str | None = Header(default=None),
-) -> str:
-    if os.getenv("DEV_AUTH", "0") == "1":
-        uid = (x_dev_user or "dev-user").strip()
-        if not uid or len(uid) > 128:
-            raise HTTPException(status_code=400, detail="Invalid development user id.")
-    else:
-        uid = _verify_firebase_token(authorization)
-    check_rate_limit(uid)
-    return uid
-
-
-def check_rate_limit(uid: str, now: float | None = None) -> None:
-    current = time.time() if now is None else now
-    with _rate_lock:
-        events = _rate_events[uid]
-        while events and current - events[0] >= RATE_LIMIT_WINDOW_SECONDS:
-            events.popleft()
-        if len(events) >= RATE_LIMIT_REQUESTS:
-            raise HTTPException(status_code=429, detail="Rate limit reached. Please wait before trying again.")
-        events.append(current)
-
-
-def groq_client() -> Groq:
-    global _groq_client
-    if _groq_client is None:
-        api_key = os.getenv("GROQ_API_KEY", "").strip()
-        if not api_key:
-            raise HTTPException(status_code=503, detail="The recall grader is not configured.")
-        _groq_client = Groq(api_key=api_key)
-    return _groq_client
-
-
-def _llm_json(context: str, summary: str) -> str:
-    response = groq_client().chat.completions.create(
-        model=os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL),
-        temperature=0,
-        response_format={"type": "json_object"},
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "Grade a learner's recall fairly using only the supplied selected-range context. "
-                    "Judge factual accuracy and whether the summary captures important ideas across the whole claimed range; "
-                    "a very broad range summarized from only one small part should score lower. List pagesReflected as page numbers "
-                    "inside the selected range whose content the summary actually reflects; use an empty list if none can be identified. "
-                    "Score generic or vague summaries below 40. If any claim contradicts the supplied text, cap recallScore at 40. "
-                    "Content outside this range does not count. "
-                    "Never accuse or speculate about dishonesty. Return JSON with integer recallScore from 0 to 100, "
-                    "feedback of at most two short sentences, keyPointsMissed as an array of at most five concise strings, "
-                    "and pagesReflected as an array of page numbers."
-                ),
-            },
-            {"role": "user", "content": f"SELECTED MATERIAL RANGE (only grading context):\n{context}\n\nLEARNER RECALL:\n{summary}"},
-        ],
-    )
-    return response.choices[0].message.content or ""
-
-
-def grade_with_retry(context: str, summary: str, generate: Callable[[str, str], str] = _llm_json) -> GradeResponse:
-    last_error: Exception | None = None
-    for _ in range(2):
-        try:
-            return GradeResponse.model_validate_json(generate(context, summary))
-        except Exception as exc:
-            last_error = exc
-    raise ValueError("The recall grader returned an invalid response.") from last_error
-
-
-@app.post("/materials", response_model=MaterialResponse)
-async def upload_material(
-    file: UploadFile = File(...),
-    topic: str = Form(..., min_length=1, max_length=120),
-    uid: str = Depends(authenticated_user),
-) -> MaterialResponse:
-    purge_expired_materials()
-    clean_topic = topic.strip()
-    if not clean_topic:
-        raise HTTPException(status_code=422, detail="Enter a topic name.")
-    data = await file.read(MAX_UPLOAD_BYTES + 1)
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail=f"Files must be no larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
-    try:
-        pages = extract_material(file.filename or "", file.content_type, data)
+        return MemberSessionRequest.valid_uuid(session_id)
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if (file.filename or "").lower().endswith(".pdf") and len(pages) > MAX_PDF_PAGES:
-        raise HTTPException(status_code=422, detail=f"Materials may contain at most {MAX_PDF_PAGES} pages.")
-    counts = [count_words(page) for page in pages]
-    material_id = str(uuid.uuid4())
-    with _material_lock:
-        materials[material_id] = Material(uid, clean_topic, pages, counts, time.time())
-    return MaterialResponse(materialId=material_id, pageCount=len(pages), pageWordCounts=counts)
+        raise HTTPException(422, "Session ID must be a UUID.") from exc
 
 
-@app.post("/checkpoint/score")
-def score_checkpoint(payload: ScoreRequest, uid: str = Depends(authenticated_user)) -> dict:
-    purge_expired_materials()
-    with _material_lock:
-        material = materials.get(payload.materialId)
-    if material is None or material.owner_uid != uid:
-        raise HTTPException(status_code=404, detail={"code": "material_not_found", "message": "Material is no longer available. Upload it again."})
-    page_count = len(material.pages)
-    if payload.toPage > page_count:
-        raise HTTPException(status_code=422, detail=f"Page numbers must be between 1 and {page_count}.")
-    if payload.toPage < payload.fromPage:
-        raise HTTPException(status_code=422, detail="The ending page must be at or after the starting page.")
-    if payload.toPage - payload.fromPage + 1 > MAX_RANGE_PAGES:
-        raise HTTPException(status_code=422, detail=f"A checkpoint can cover at most {MAX_RANGE_PAGES} pages.")
-    summary_words = count_words(payload.summary)
-    if not SUMMARY_MIN_WORDS <= summary_words <= SUMMARY_MAX_WORDS:
-        raise HTTPException(status_code=422, detail=f"Recall must be between {SUMMARY_MIN_WORDS} and {SUMMARY_MAX_WORDS} words.")
+def create_app(settings=None, *, store=None, blobs=None, grader=None, verifier=None, clock=None):
+    injected = any(value is not None for value in (store, blobs, grader, verifier, clock))
+    settings = settings or Settings.from_env()
 
-    selected_pages = material.pages[payload.fromPage - 1:payload.toPage]
-    words_per_page = max(1, MAX_CONTEXT_WORDS // len(selected_pages))
-    context = "\n\n".join(
-        f"PAGE {payload.fromPage + offset}:\n{sample_range_text([page], words_per_page)}"
-        for offset, page in enumerate(selected_pages)
+    @asynccontextmanager
+    async def lifespan(app):
+        settings.validate(injected=injected)
+        firebase_app = None
+        actual_store, actual_blobs, actual_verifier = store, blobs, verifier
+        if actual_store is None:
+            if settings.store_backend == "memory":
+                actual_store, actual_blobs = MemoryStore(), MemoryBlobs()
+            else:
+                credential = (
+                    credentials.Certificate(json.loads(settings.service_account_json))
+                    if settings.service_account_json
+                    else None
+                )
+                firebase_app = firebase_admin.initialize_app(
+                    credential,
+                    {
+                        "projectId": settings.project_id,
+                        "storageBucket": settings.storage_bucket,
+                        "httpTimeout": 10,
+                    },
+                    name=f"focusmaxxing-{uuid.uuid4()}",
+                )
+                actual_store = FirestoreStore(firestore.client(app=firebase_app))
+                actual_blobs = FirebaseBlobs(storage.bucket(app=firebase_app))
+        if actual_blobs is None:
+            raise ValueError("An explicit blob store is required with an injected document store")
+        if actual_verifier is None:
+
+            def actual_verifier(token):
+                return auth.verify_id_token(token, app=firebase_app, check_revoked=True)
+
+        actual_grader = grader or GroqGrader(settings)
+        app.state.settings, app.state.verifier = settings, actual_verifier
+        app.state.service = StudyService(actual_store, actual_blobs, settings, actual_grader, clock)
+        app.state.limiter = RateLimiter(actual_store, app.state.service.clock)
+        try:
+            yield
+        finally:
+            if isinstance(actual_grader, GroqGrader):
+                actual_grader.close()
+            if firebase_app:
+                firebase_admin.delete_app(firebase_app)
+
+    app = FastAPI(
+        title="Focusmaxxing V1 beta", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
     )
-    words_covered = sum(material.page_word_counts[payload.fromPage - 1:payload.toPage])
-    try:
-        grade = grade_with_retry(context, payload.summary)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail="Recall grading failed. Please try this checkpoint again.") from exc
-    return {
-        "recallScore": grade.recallScore,
-        "wordsCovered": words_covered,
-        "feedback": grade.feedback,
-        "keyPointsMissed": grade.keyPointsMissed,
-        "pagesReflected": [page for page in grade.pagesReflected if payload.fromPage <= page <= payload.toPage],
-    }
+    app.add_middleware(BoundaryMiddleware, owner=app)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request, exc):
+        # Pydantic's default response echoes input values, including summaries.
+        return JSONResponse(
+            {"detail": {"code": "invalid_request", "message": "Invalid request fields or values."}},
+            status_code=422,
+        )
+
+    @app.exception_handler(GoogleAPICallError)
+    async def firebase_error(request, exc):
+        return JSONResponse(
+            {
+                "detail": {
+                    "code": "persistence_unavailable",
+                    "message": "Persistence unavailable. Retry shortly.",
+                }
+            },
+            status_code=503,
+        )
+
+    @app.get("/health")
+    def health():
+        return {"status": "ok"}
+
+    @app.get("/ready")
+    def ready(svc=Depends(service)):
+        try:
+            svc.store.ready()
+            svc.blobs.ready()
+            if isinstance(svc.grader, GroqGrader) and svc.grader.client is None:
+                raise ValueError("Grader not configured")
+        except Exception as exc:
+            raise HTTPException(503, "Dependencies are not ready.") from exc
+        return {"status": "ready"}
+
+    @app.post("/materials")
+    async def upload_material(request: Request, uid=Depends(current_user), svc=Depends(service)):
+        async with request.form(max_files=1, max_fields=1, max_part_size=1024) as form:
+            file, topic = form.get("file"), form.get("topic")
+            if (
+                set(form.keys()) != {"file", "topic"}
+                or len(form.multi_items()) != 2
+                or not isinstance(file, UploadFile)
+                or not isinstance(topic, str)
+                or not 1 <= len(topic.strip()) <= 120
+            ):
+                raise HTTPException(422, "Supply exactly one file and a topic of 1–120 characters.")
+            data = await file.read(MAX_UPLOAD_BYTES + 1)
+            if len(data) > MAX_UPLOAD_BYTES:
+                raise HTTPException(413, "File exceeds the 20 MiB upload limit.")
+            try:
+                pages = await run_in_threadpool(
+                    extract_material, file.filename or "", file.content_type, data
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            material_id = str(uuid.uuid4())
+            content_type = (
+                "application/pdf" if (file.filename or "").lower().endswith(".pdf") else "text/plain"
+            )
+            metadata = {
+                "ownerUid": uid,
+                "topic": topic.strip(),
+                "pageCount": len(pages),
+                "pageWordCounts": [count_words(page) for page in pages],
+                "contentType": content_type,
+                "createdAtMs": svc.clock(),
+            }
+            await run_in_threadpool(svc.blobs.put, material_id, data, pages, content_type)
+            # Commit outcome may be ambiguous on network failure; retain blobs for reconciliation.
+            await run_in_threadpool(
+                svc.store.run, lambda tx: tx.put(f"backendMaterials/{material_id}", metadata)
+            )
+            return {
+                "materialId": material_id,
+                "pageCount": len(pages),
+                "pageWordCounts": metadata["pageWordCounts"],
+            }
+
+    @app.post("/sessions/start")
+    def start(payload: StartRequest, uid=Depends(current_user), svc=Depends(service)):
+        return svc.start(payload, uid)
+
+    @app.get("/sessions/active")
+    def active_session(uid=Depends(current_user), svc=Depends(service)):
+        return svc.active_session(uid)
+
+    @app.post("/sessions/{session_id}/pause")
+    def pause(session_id: str, uid=Depends(current_user), svc=Depends(service)):
+        return svc.transition(valid_session_id(session_id), uid, True)
+
+    @app.post("/sessions/{session_id}/resume")
+    def resume(session_id: str, uid=Depends(current_user), svc=Depends(service)):
+        return svc.transition(valid_session_id(session_id), uid, False)
+
+    @app.post("/checkpoint/score")
+    def checkpoint(payload: ScoreRequest, uid=Depends(current_user), svc=Depends(service)):
+        return svc.checkpoint(payload, uid)
+
+    @app.post("/sessions/{session_id}/finish")
+    def finish(session_id: str, payload: FinishRequest, uid=Depends(current_user), svc=Depends(service)):
+        return svc.finish(valid_session_id(session_id), uid, payload.abandoned)
+
+    @app.post("/rooms/{code}/start")
+    def room_start(code: str, payload: RoomStartRequest, uid=Depends(current_user), svc=Depends(service)):
+        return svc.start_room(valid_code(code), payload, uid)
+
+    @app.get("/rooms/{code}/material")
+    def room_material(code: str, uid=Depends(current_user), svc=Depends(service)):
+        content, content_type = svc.room_material(valid_code(code), uid)
+        return Response(content, media_type=content_type, headers={"Content-Disposition": "attachment"})
+
+    @app.post("/rooms/{code}/sessions")
+    def room_session(
+        code: str, payload: MemberSessionRequest, uid=Depends(current_user), svc=Depends(service)
+    ):
+        return svc.member_session(valid_code(code), payload, uid)
+
+    @app.post("/rooms/{code}/settle")
+    def room_settle(code: str, uid=Depends(current_user), svc=Depends(service)):
+        return svc.settle_room(valid_code(code), uid)
+
+    return app
+
+
+# No .env is implicitly loaded. Local use: uvicorn --env-file .env main:app.
+app = create_app()

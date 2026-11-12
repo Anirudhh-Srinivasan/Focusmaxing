@@ -1,0 +1,13 @@
+.env
+.env.*
+*.service-account.json
+*.pem
+.venv
+__pycache__
+.pytest_cache
+.ruff_cache
+tests
+*.md
+.coverage
+htmlcov
+.git
