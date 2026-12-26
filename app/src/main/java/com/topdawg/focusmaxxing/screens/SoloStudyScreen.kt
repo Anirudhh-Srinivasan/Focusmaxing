@@ -8,6 +8,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -137,7 +138,10 @@ fun SoloStudyScreen(viewModel: SoloViewModel, onBack: () -> Unit) {
         PixelCard(Modifier.fillMaxWidth()) {
             Text("SESSION LENGTH", color = ArcadeColors.Text, style = MaterialTheme.typography.titleMedium); Spacer(Modifier.height(10.dp))
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                 SoloConstants.SESSION_LENGTHS_MINUTES.forEach { minutes ->
                     DurationChip(if (BuildConfig.DEBUG && minutes == 2) "2 MIN · DEBUG" else "$minutes MIN", duration == minutes) { onDuration(minutes) }
                 }
@@ -210,10 +214,10 @@ fun SoloStudyScreen(viewModel: SoloViewModel, onBack: () -> Unit) {
         }
         error?.takeIf(String::isNotBlank)?.let { Text(it, color = ArcadeColors.Danger, modifier = Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall) }
     if (material.isPdf) {
-            LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) { items(material.pageCount) { index -> PdfPage(material.localPath, index, Modifier.fillMaxWidth()) } }
+            LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) { items(material.pageCount) { index -> PdfPage(material.localPath, index, Modifier.fillMaxWidth()) } }
         } else if (textResult.isFailure) {
             Column(Modifier.padding(20.dp)) { Text("Could not read this text material from private storage.", color = ArcadeColors.Danger); TextButton(onClick = onLeaveRequested) { Text("Leave session") } }
-        } else LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp)) {
+        } else LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp)) {
             itemsIndexed(textPages) { index, page ->
                 Text("PAGE ${index + 1}", color = ArcadeColors.TextMuted, style = MaterialTheme.typography.labelMedium)
                 Text(page, Modifier.padding(vertical = 16.dp), color = Color(0xFFF0EEE8), style = MaterialTheme.typography.bodyLarge.copy(fontSize = 18.sp, lineHeight = 30.sp))

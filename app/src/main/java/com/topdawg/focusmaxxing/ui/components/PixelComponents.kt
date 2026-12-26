@@ -22,8 +22,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.*
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
@@ -379,16 +377,12 @@ fun PixelScaffold(
         modifier = modifier,
         contentWindowInsets = safeWindowInsets(),
         topBar = {
-            TopAppBar(
-                title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                navigationIcon = {
-                    if (onBack != null) IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
+            PixelTopBar(
+                title = title,
+                navigation = onBack?.let { back ->
+                    { IconButton(onClick = back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") } }
                 },
-                actions = { actions?.invoke(this) },
-                windowInsets = topWindowInsets(),
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = ArcadeColors.Background)
+                actions = actions
             )
         },
         content = content

@@ -4,6 +4,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.collectAsState
@@ -206,7 +208,7 @@ private fun HomeUi(
                     }
                 }
             }
-            if (rooms.isEmpty()) {
+            if (!roomsLoading && error == null && rooms.isEmpty()) {
                 item {
                     PixelEmptyState(
                         title = "NO LOBBIES",
@@ -269,17 +271,15 @@ private fun HomeTopBar(
     onRequests: () -> Unit,
     onSignOut: () -> Unit
 ) {
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             // Background first so it extends behind the status bar / camera cutout, then the
             // inset so the bar content starts below them.
             .background(ArcadeColors.Background)
             .windowInsetsPadding(topWindowInsets())
-            .heightIn(min = 56.dp)
             .padding(horizontal = ArcadeDimens.Space3, vertical = ArcadeDimens.Space2),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(ArcadeDimens.Space2)
+        verticalArrangement = Arrangement.spacedBy(ArcadeDimens.Space2)
     ) {
         Text(
             text = "FOCUSMAXXING",
@@ -289,7 +289,7 @@ private fun HomeTopBar(
             overflow = TextOverflow.Ellipsis
         )
         Row(
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(ArcadeDimens.Space2)
         ) {
             PixelButton("Friends", onFriends, kind = PixelButtonKind.Secondary, modifier = Modifier.heightIn(min = ArcadeDimens.MinimumTouchTarget))
@@ -312,7 +312,7 @@ private fun PlayerCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(ArcadeDimens.Space3)
             ) {
-                Column(Modifier.fillMaxWidth()) {
+                Column(Modifier.weight(1f)) {
                     Text(
                         text = profile.username,
                         color = ArcadeColors.Text,
@@ -347,7 +347,7 @@ private fun PublicRoomCard(room: Room, onClick: () -> Unit) {
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(ArcadeDimens.Space3)
         ) {
-            Column(Modifier.fillMaxWidth().padding(vertical = ArcadeDimens.Space2)) {
+            Column(Modifier.weight(1f).padding(vertical = ArcadeDimens.Space2)) {
                 Text(
                     text = room.name,
                     color = ArcadeColors.Text,
